@@ -1,4 +1,4 @@
-"""Teacher-force wrapped prose and save residual states at complete loop boundaries."""
+"""Teacher-force wrapped prose and save count summaries or all sampled states."""
 
 from __future__ import annotations
 
@@ -7,15 +7,18 @@ import hashlib
 import importlib.metadata
 import json
 import random
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
+from tqdm.auto import tqdm
 import torch
 
 from .data import annotate_tokens
 from .io import write_json
 from .models import LoopCapture, forward_model, load_model
+from .summaries import CountSummary, document_split
 
 
 @contextmanager
@@ -26,7 +29,10 @@ def recording_run(path: Path, metadata: dict):
         yield
     except BaseException as error:
         metadata.update(status="failed", error=f"{type(error).__name__}: {error}")
-        write_json(path, metadata)
+        try:
+            write_json(path, metadata)
+        except OSError as metadata_error:
+            print(f"Could not record run failure: {metadata_error}", file=sys.stderr)
         raise
     else:
         metadata["status"] = "complete"
@@ -114,6 +120,37 @@ def collect(args: argparse.Namespace) -> None:
     if args.max_examples is not None and args.max_examples < 1:
         raise ValueError("--max-examples must be positive.")
     examples = read_examples(args.dataset, args.max_examples)
+    save_all_states = getattr(args, "save_all_states", False)
+    compact_settings = {
+        "min_lines": getattr(args, "min_lines", 2),
+        "max_count": getattr(args, "max_count", 150),
+        "test_fraction": getattr(args, "test_fraction", 0.25),
+        "seed": args.seed,
+    }
+    summary = None
+    compact_split = None
+    if not save_all_states:
+        if compact_settings["min_lines"] < 0 or compact_settings["max_count"] < 1:
+            raise ValueError(
+                "--min-lines must be nonnegative and --max-count positive."
+            )
+        documents = [example["document_id"] for example in examples]
+        train, test = document_split(
+            documents, args.seed, compact_settings["test_fraction"]
+        )
+        compact_split = {
+            "train_documents": sorted(
+                {doc for doc, keep in zip(documents, train) if keep}
+            ),
+            "test_documents": sorted(
+                {doc for doc, keep in zip(documents, test) if keep}
+            ),
+        }
+        summary = CountSummary(
+            set(compact_split["train_documents"]),
+            compact_settings["min_lines"],
+            compact_settings["max_count"],
+        )
     if args.output.exists():
         raise FileExistsError(f"Choose a new output directory: {args.output}")
     random.seed(args.seed)
@@ -135,7 +172,8 @@ def collect(args: argparse.Namespace) -> None:
     newline_ids = newline_token_ids(tokenizer, vocabulary_size)
     args.output.mkdir(parents=True)
     run_metadata = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "storage_mode": "all_states" if save_all_states else "compact",
         "status": "collecting",
         "model": args.model,
         "model_provenance": provenance,
@@ -154,13 +192,18 @@ def collect(args: argparse.Namespace) -> None:
             for name in ("torch", "transformers", "numpy")
         },
     }
+    if summary is not None:
+        run_metadata["compact_settings"] = compact_settings
+        run_metadata["compact_split"] = compact_split
     metadata_path = args.output / "run.json"
     input_device = next(model.parameters()).device
     with (
         recording_run(metadata_path, run_metadata),
         (args.output / "index.jsonl").open("w", encoding="utf-8") as index,
     ):
-        for example_number, example in enumerate(examples):
+        for example_number, example in enumerate(
+            tqdm(examples, desc="Collecting states", unit="example", dynamic_ncols=True)
+        ):
             encoded = tokenizer(
                 example["text"],
                 return_tensors="pt",
@@ -202,10 +245,11 @@ def collect(args: argparse.Namespace) -> None:
             states = np.stack([state.numpy() for state in capture.states])
             if not np.isfinite(states).all():
                 raise ValueError("Model produced non-finite residual states.")
-            # NPY permits loop slices to be memory-mapped during analysis. A
-            # compressed all-loop archive would be decompressed again per loop.
-            shard_name = f"example_{example_number:06d}.npy"
-            np.save(args.output / shard_name, states, allow_pickle=False)
+            shard_name = None
+            if save_all_states:
+                # NPY permits loop slices to be memory-mapped during analysis.
+                shard_name = f"example_{example_number:06d}.npy"
+                np.save(args.output / shard_name, states, allow_pickle=False)
             selected_rows = []
             token_in_line = 0
             for row in annotations:
@@ -216,6 +260,8 @@ def collect(args: argparse.Namespace) -> None:
                 row["tokens_in_line"] = token_in_line
                 if row["token_index"] in positions:
                     selected_rows.append(row)
+            if summary is not None:
+                summary.update(example["document_id"], selected_rows, states)
             behavior = []
             for row in annotations[:-1]:
                 if row["valid_for_geometry"] and row["at_word_end"]:
@@ -242,11 +288,9 @@ def collect(args: argparse.Namespace) -> None:
                 + "\n"
             )
             index.flush()
-            print(
-                f"[{example_number + 1}/{len(examples)}] {example['example_id']}: {states.shape}",
-                flush=True,
-            )
             del outputs, states
+        if summary is not None:
+            summary.save(args.output / "count_summary.npz")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -276,6 +320,29 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--max-positions", type=int, default=64)
     result.add_argument("--max-examples", type=int)
     result.add_argument("--seed", type=int, default=42)
+    result.add_argument(
+        "--save-all-states",
+        action="store_true",
+        help="Save every sampled state for residual probes and individual trajectories. Default: compact count summaries only.",
+    )
+    result.add_argument(
+        "--min-lines",
+        type=int,
+        default=2,
+        help="Compact geometry filter; must match analysis.",
+    )
+    result.add_argument(
+        "--max-count",
+        type=int,
+        default=150,
+        help="Compact geometry filter; must match analysis.",
+    )
+    result.add_argument(
+        "--test-fraction",
+        type=float,
+        default=0.25,
+        help="Compact document split; must match analysis.",
+    )
     return result
 
 

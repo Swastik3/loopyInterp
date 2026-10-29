@@ -9,12 +9,15 @@ from pathlib import Path
 
 import matplotlib
 import numpy as np
+from tqdm.auto import tqdm
 from scipy.linalg import subspace_angles
 from sklearn.decomposition import PCA
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+
+from .summaries import document_split, load_count_means
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -30,24 +33,6 @@ def load_states(path: Path):
             yield archive["states"]
     else:
         raise ValueError(f"Unsupported state shard format: {path.name}")
-
-
-def document_split(
-    document_ids: list[str], seed: int, test_fraction: float
-) -> tuple[np.ndarray, np.ndarray]:
-    """All widths and tokens of the same source document stay in one partition."""
-    documents = sorted(set(document_ids))
-    if len(documents) < 4:
-        raise ValueError(
-            "At least four distinct source documents are required for held-out analysis."
-        )
-    if not 0 < test_fraction < 1:
-        raise ValueError("--test-fraction must be between zero and one.")
-    shuffled = np.random.default_rng(seed).permutation(documents)
-    number_test = min(len(documents) - 2, max(1, round(len(documents) * test_fraction)))
-    test_documents = set(shuffled[:number_test])
-    test = np.array([document in test_documents for document in document_ids])
-    return ~test, test
 
 
 def count_means(
@@ -144,6 +129,19 @@ def analyze(args: argparse.Namespace) -> None:
     run = json.loads((args.run / "run.json").read_text(encoding="utf-8"))
     if run["status"] != "complete":
         raise ValueError("Collection did not finish; choose a complete run.")
+    compact = run.get("storage_mode") == "compact"
+    compact_labels, compact_means = None, None
+    if compact:
+        for setting in ("min_lines", "max_count", "test_fraction", "seed"):
+            if getattr(args, setting) != run["compact_settings"][setting]:
+                raise ValueError(
+                    f"Compact runs fix {setting} during collection; use "
+                    f"--{setting.replace('_', '-')} {run['compact_settings'][setting]}. "
+                    "Collect with --save-all-states to change filters or the split later."
+                )
+        compact_labels, compact_means = load_count_means(
+            args.run / "count_summary.npz", run["loops"], args.min_count_samples
+        )
     entries = [
         json.loads(line)
         for line in (args.run / "index.jsonl").read_text(encoding="utf-8").splitlines()
@@ -165,7 +163,16 @@ def analyze(args: argparse.Namespace) -> None:
                 annotations.append(row)
                 groups.append(entry["document_id"])
         selectors.append(selection)
-    train, test = document_split(groups, args.seed, args.test_fraction)
+    if compact:
+        split = run["compact_split"]
+        train = np.isin(groups, split["train_documents"])
+        test = np.isin(groups, split["test_documents"])
+        if not train.any() or not test.any():
+            raise ValueError(
+                "Compact analysis needs eligible positions in both document partitions."
+            )
+    else:
+        train, test = document_split(groups, args.seed, args.test_fraction)
     counts = np.array([row["char_count"] for row in annotations])
     targets = {
         "character_count": counts.astype(float),
@@ -194,8 +201,12 @@ def analyze(args: argparse.Namespace) -> None:
         "source_run": run,
         "split": {
             "seed": args.seed,
-            "train_documents": sorted(set(np.array(groups)[train])),
-            "test_documents": sorted(set(np.array(groups)[test])),
+            "train_documents": run["compact_split"]["train_documents"]
+            if compact
+            else sorted(set(np.array(groups)[train])),
+            "test_documents": run["compact_split"]["test_documents"]
+            if compact
+            else sorted(set(np.array(groups)[test])),
             "train_positions": int(train.sum()),
             "test_positions": int(test.sum()),
         },
@@ -227,25 +238,37 @@ def analyze(args: argparse.Namespace) -> None:
     }
     args.output.mkdir(parents=True)
     means_by_loop, labels_by_loop, bases, spectra = [], [], [], []
-    for loop_index in range(run["loops"]):
-        chunks = []
-        for entry, selection in zip(entries, selectors):
-            if not selection:
-                continue
-            with load_states(args.run / entry["shard"]) as shard_states:
-                if shard_states.ndim != 3 or shard_states.shape[:2] != (
-                    run["loops"],
-                    len(entry["positions"]),
-                ):
-                    raise ValueError(f"Unexpected shard dimensions: {entry['shard']}")
-                selected_states = shard_states[loop_index, selection].astype(np.float32)
-                if not np.isfinite(selected_states).all():
-                    raise ValueError(f"Non-finite residual states: {entry['shard']}")
-                chunks.append(selected_states)
-        states = np.concatenate(chunks)
-        labels, means = count_means(
-            states[train], counts[train], args.min_count_samples
-        )
+    for loop_index in tqdm(
+        range(run["loops"]), desc="Analyzing geometry", unit="loop", dynamic_ncols=True
+    ):
+        states = None
+        if compact:
+            labels, means = compact_labels, compact_means[loop_index]
+        else:
+            chunks = []
+            for entry, selection in zip(entries, selectors):
+                if not selection:
+                    continue
+                with load_states(args.run / entry["shard"]) as shard_states:
+                    if shard_states.ndim != 3 or shard_states.shape[:2] != (
+                        run["loops"],
+                        len(entry["positions"]),
+                    ):
+                        raise ValueError(
+                            f"Unexpected shard dimensions: {entry['shard']}"
+                        )
+                    selected_states = shard_states[loop_index, selection].astype(
+                        np.float32
+                    )
+                    if not np.isfinite(selected_states).all():
+                        raise ValueError(
+                            f"Non-finite residual states: {entry['shard']}"
+                        )
+                    chunks.append(selected_states)
+            states = np.concatenate(chunks)
+            labels, means = count_means(
+                states[train], counts[train], args.min_count_samples
+            )
         basis, spectrum, participation_ratio = fit_count_subspace(means, args.rank)
         means_by_loop.append(means)
         labels_by_loop.append(labels)
@@ -259,11 +282,25 @@ def analyze(args: argparse.Namespace) -> None:
                 "participation_ratio": participation_ratio,
                 "variance_in_count_subspace": float(spectrum[: basis.shape[1]].sum()),
                 "probes": {
-                    name: probe_scores(states, target, train, test, args.alpha)
+                    name: (
+                        {
+                            "status": "unavailable",
+                            "reason": "Raw states were not saved; collect with --save-all-states.",
+                        }
+                        if compact
+                        else probe_scores(states, target, train, test, args.alpha)
+                    )
                     for name, target in targets.items()
                 },
-                "count_subspace_probe": probe_scores(
-                    states @ basis, counts.astype(float), train, test, args.alpha
+                "count_subspace_probe": (
+                    {
+                        "status": "unavailable",
+                        "reason": "Raw states were not saved; collect with --save-all-states.",
+                    }
+                    if compact
+                    else probe_scores(
+                        states @ basis, counts.astype(float), train, test, args.alpha
+                    )
                 ),
             }
         )
@@ -274,7 +311,6 @@ def analyze(args: argparse.Namespace) -> None:
             counts=labels,
             means=means,
         )
-        print(f"Analyzed loop {loop_index + 1}/{run['loops']}", flush=True)
     # Pooled training means provide one coordinate system across all loops.
     common_pca = PCA(n_components=3, svd_solver="full").fit(
         np.concatenate(means_by_loop)
@@ -349,6 +385,17 @@ def plot_results(
         xlabel="Loop", ylabel="Held-out R²", title="Document-held-out ridge probes"
     )
     axes[1].legend(fontsize=7)
+    if summary["source_run"].get("storage_mode") == "compact":
+        axes[1].set_title("Residual probes unavailable")
+        axes[1].text(
+            0.5,
+            0.5,
+            "Collect with --save-all-states",
+            transform=axes[1].transAxes,
+            ha="center",
+            va="center",
+            fontsize=8,
+        )
     for loop, spectrum in enumerate(spectra, 1):
         axes[2].plot(
             np.arange(1, min(20, len(spectrum)) + 1),

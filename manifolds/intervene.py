@@ -19,6 +19,7 @@ import random
 from typing import Any, Sequence
 
 import numpy as np
+from tqdm.auto import tqdm
 import torch
 
 
@@ -344,7 +345,9 @@ def intervene(args: argparse.Namespace) -> None:
     output_path = args.output / "intervention.json"
     write_json(output_path, result)
 
-    for example_number, example in selected:
+    for example_number, example in tqdm(
+        selected, desc="Intervening", unit="example", dynamic_ncols=True
+    ):
         encoded = tokenizer(
             example["text"],
             return_tensors="pt",
@@ -422,10 +425,6 @@ def intervene(args: argparse.Namespace) -> None:
             all_magnitude[name].append(magnitude)
             del outputs
         result["examples"].append(example_result)
-        print(
-            f"Intervened on held-out example {len(result['examples'])}/{len(selected)}: {example['example_id']}",
-            flush=True,
-        )
 
     result["conditions"] = {
         name: {

@@ -45,11 +45,30 @@ Models occupy several GB on disk; a float32 checkpoint can be larger than its
 bfloat16 inference copy. Huginn parameters alone need roughly 7 GB in memory at
 bfloat16. Its full sequence logits, attention, and working memory need additional space.
 Use a larger GPU or CPU RAM for Huginn. The code uses one unpadded example at a
-time and disables the KV cache. Captured states are float32 on CPU; disk use grows
-as `examples × loops × sampled_positions × hidden_size × 4` bytes. Shards are NPY
-arrays so analysis can memory-map one loop without decompressing every loop.
-Estimate storage before a full-width sweep. Probe fitting loads one loop's
+time and disables the KV cache. Compact collection is the default: it accumulates training-only count sums in
+float64 and writes `count_summary.npz`, plus position labels and newline behavior.
+Its activation storage scales with `loops × populated_count_bins × hidden_size`,
+independent of the number of examples. Count manifolds, PCA/SVD, subspace angles,
+behavior, metadata baselines, and the fitted bases for causal ablations remain
+available. It does not retain individual residuals, so residual probes (including
+the count-subspace probe) and raw token trajectories are explicitly unavailable.
+
+Use `--save-all-states` to preserve every sampled residual as float32 NPY shards:
+
+```bash
+bash manifolds/run_word_wrap.sh ouro data/wordwrap_wikitext.jsonl results/ouro-full --save-all-states
+```
+
+For direct collection, append the same flag to `python -m manifolds.collect`.
+Full-state disk use grows as `examples × loops × sampled_positions × hidden_size × 4`
+bytes. Estimate storage before a full-width sweep. Analysis loads one loop's
 selected positions into RAM at a time.
+
+Compact mode fixes `--min-lines` (default 2), `--max-count` (150), `--seed` (42),
+and `--test-fraction` (0.25) during collection. Supply matching values to analysis;
+a mismatch raises an error. The split is chosen from source documents before
+inference and stored with the run. Rank and minimum count-bin sample thresholds
+can still be changed later. Full-state runs allow changing all analysis settings.
 
 ## Small pipeline check
 
@@ -57,16 +76,20 @@ The bundled corpus contains ten synthetic passages. It checks the pipeline and i
 too small to support research conclusions.
 
 ```bash
+bash manifolds/prepare_word_wrap.sh
 bash manifolds/run_word_wrap.sh ouro
 bash manifolds/run_word_wrap.sh huginn
 ```
 
-The wrapper uses widths 20, 40, and 60, a maximum of 64 sampled token endpoints per
-example, and a 512-token limit. Outputs go to `results/wordwrap-<model>/`. Supply a
+Preparation writes `data/wordwrap_smoke.jsonl` once at widths 20, 40, and 60.
+The run wrapper reuses this file, with a maximum of 64 sampled token endpoints per
+example and a 512-token limit. It never creates or overwrites a dataset.
+Progress bars automatically select terminal or notebook display during collection,
+analysis, and optional interventions. Outputs go to `results/wordwrap-<model>/`. Supply a
 new output directory for another run:
 
 ```bash
-LOOPS=16 bash manifolds/run_word_wrap.sh huginn manifolds/data/smoke_corpus.txt results/huginn-16
+LOOPS=16 bash manifolds/run_word_wrap.sh huginn data/wordwrap_smoke.jsonl results/huginn-16
 ```
 
 ## Prepare WikiText
@@ -77,12 +100,14 @@ With your Python environment activated, run this from the project root:
 bash manifolds/setup_wikitext.sh
 ```
 
-The script installs the Hugging Face CLI and PyArrow, downloads only WikiText-2's
+The script uses the Hugging Face CLI and PyArrow from the requirements, downloads only WikiText-2's
 raw training shard, and creates `data/wikitext_prose.jsonl`. PyArrow is needed only
 for conversion. Once preparation finishes, run the experiment separately:
 
 ```bash
-bash manifolds/run_word_wrap.sh ouro data/wikitext_prose.jsonl results/ouro-wikitext
+bash manifolds/prepare_word_wrap.sh data/wikitext_prose.jsonl data/wordwrap_wikitext.jsonl
+bash manifolds/run_word_wrap.sh ouro data/wordwrap_wikitext.jsonl results/ouro-wikitext
+bash manifolds/run_word_wrap.sh huginn data/wordwrap_wikitext.jsonl results/huginn-wikitext
 ```
 
 The converter identifies
@@ -113,14 +138,14 @@ python -m manifolds.data --corpus /path/to/prose.jsonl --output results/data.jso
 
 python -m manifolds.collect --model ouro --model-dir models/ouro \
     --dataset results/data.jsonl --output results/ouro-4/states \
-    --loops 4 --device cuda --dtype bfloat16 --max-positions 64 --max-tokens 512
+    --loops 4 --device cuda --dtype bfloat16 --max-positions 64 --max-tokens 512 --save-all-states
 
 python -m manifolds.analyze --run results/ouro-4/states \
     --output results/ouro-4/analysis --rank 5 --min-lines 2 --seed 42
 
 python -m manifolds.collect --model huginn --model-dir models/huginn \
     --dataset results/data.jsonl --output results/huginn-32/states \
-    --loops 32 --device cuda --dtype bfloat16 --max-positions 64 --max-tokens 512
+    --loops 32 --device cuda --dtype bfloat16 --max-positions 64 --max-tokens 512 --save-all-states
 
 python -m manifolds.analyze --run results/huginn-32/states \
     --output results/huginn-32/analysis --rank 5 --min-lines 2 --seed 42
@@ -178,6 +203,7 @@ at four loops; depths above four are extrapolation conditions.
 ## Explore saved results
 
 Open [explore_word_wrap.ipynb](explore_word_wrap.ipynb) in JupyterLab after a completed run.
+Compact runs skip residual-probe and raw-state plots with an explanatory message.
 Set RUN_DIR to the result folder, then run the cells in order. The notebook shows
 newline behavior, held-out probes, count geometry, subspace angles, and individual
 token trajectories. Optional paths enable another-run comparisons and saved
@@ -201,8 +227,8 @@ python -m manifolds.intervene --model ouro --model-dir models/ouro \
 
 ## Outputs and checks
 
-Collection writes `run.json`, `index.jsonl`, and one NumPy state shard
-per example. `run.json` records model provenance, dataset SHA-256, versions,
+Collection writes `run.json` and `index.jsonl`, plus `count_summary.npz` in compact
+mode or one NumPy state shard per example with `--save-all-states`. `run.json` records model provenance, dataset SHA-256, versions,
 sampling, depth, and seed. Failed/interrupted runs remain unusable by analysis;
 use a new directory when retrying. Analysis writes:
 
