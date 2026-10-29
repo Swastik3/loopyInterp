@@ -1,0 +1,19 @@
+This is a synthetic English smoke corpus written for software checks. These passages are deliberately small and do not constitute the diverse evaluation corpus used in the Anthropic experiment. The river carried fallen leaves beneath the old stone bridge while two walkers followed a narrow path beside the water. At the next bend they paused to watch the evening light settle on the reeds and reflected clouds.
+
+A young gardener planted beans in three wooden boxes near the kitchen door. Each morning she checked the soil before adding water and recording changes in a small notebook. The first leaves appeared after several warm days, and soon the vines began to climb the strings that hung from the fence. A neighbor offered advice about keeping the roots cool during the summer.
+
+The village library opened early on market days so visitors could return books before the square became crowded. A volunteer arranged maps on the large table and placed a vase of flowers beside the window. Children searched the shelves for stories about distant places while their parents read the local paper. Outside, a delivery cart stopped beside the steps.
+
+During the quiet afternoon a student repaired a small radio at a desk near the attic window. She sorted the loose screws into a shallow dish and drew a diagram before removing the cracked cover. When she finally turned the dial, a clear voice emerged from the speaker. She smiled and wrote down the parts that still needed attention.
+
+The coastal train passed fields of barley before reaching the long curve above the harbor. From his seat a traveler could see fishing boats moving between the buoys and a white ferry waiting at the pier. He folded the timetable and took out a pencil to sketch the scene. A bank of distant clouds promised rain before the end of the journey.
+
+On Saturday the museum prepared a room for an exhibition of ordinary tools. The curator wanted visitors to notice the marks left by years of use rather than imagine the objects as new. She placed a carpenter's plane beside a pair of worn gloves and a ruler with faded numbers. Each short description explained who had used the tool and what work it had made possible.
+
+A group of friends followed a marked trail through the hills after breakfast. They carried bread, apples, and a flask of tea in their bags. At midday they reached a sheltered clearing where the path divided around a patch of young trees. They compared the map with the shape of the valley before choosing the route that led toward the lake.
+
+The baker arrived before sunrise and switched on the lights above the workbench. Bowls of flour stood beside a jug of water and a jar of coarse salt. He mixed the first batch slowly, then covered the dough while the oven warmed. As the street grew busy, the smell of fresh bread drifted through the open doorway and across the quiet courtyard.
+
+In a classroom overlooking the playground, a teacher laid out paper, string, and wooden blocks for an afternoon project. The children planned bridges that could hold a small toy cart. Some began with drawings while others tested how the blocks balanced. After each attempt they described what had changed and decided which part of the design to improve next.
+
+The night watch at the observatory began with a careful check of the weather log. A thin layer of cloud moved toward the eastern horizon, leaving a clear view overhead. The assistant adjusted the instrument and waited for the image to settle on the screen. Before making the next observation, she recorded the time and compared the new reading with the earlier measurements.

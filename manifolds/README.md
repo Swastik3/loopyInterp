@@ -1,0 +1,189 @@
+# Word-wrap manifolds across recurrent loops
+
+This experiment studies how Ouro and Huginn represent character position as the
+same transformer blocks run repeatedly. It adapts the character-count geometry
+experiment in [Anthropic's paper](https://transformer-circuits.pub/2025/linebreaks/index.html)
+([archival HTML](https://arxiv.org/html/2601.04480v1)).
+
+The task is continuation of ordinary prose with an **implicit** line-width limit.
+There is no instruction, chat template, or printed width. Prose is greedily wrapped
+at word boundaries. The model receives the correct wrapped text under teacher
+forcing; this isolates internal representations from errors in generated prose.
+
+This is an open-model adaptation of the counting, geometry, and subspace-ablation
+experiments. Anthropic used Claude 3.5 Haiku and a private feature dictionary. Its
+complete attribution graphs, dictionary features, and attention-head circuit are
+outside the scope of this code. Similar-looking PCA curves do not establish the
+same mechanism or successful word wrapping.
+
+## Setup and downloads
+
+Run commands from the repository root, using Python 3.10–3.12 and Bash (Linux,
+WSL, or Git Bash). Create a fresh virtual environment to avoid incompatible
+preinstalled Torch, torchvision, and Transformers packages.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate                 # Git Bash on Windows: source .venv/Scripts/activate
+python -m pip install -r manifolds/requirements.txt
+bash download_models.sh
+```
+
+Install the appropriate CUDA-enabled **Torch 2.6.0** build first if needed; the
+requirements preserve that version. CPU inference is supported but slow. Both
+models need their custom Python implementation, so collection explicitly loads
+local code using `trust_remote_code=True`. Downloading alone executes no model
+code.
+
+`download_models.sh` runs two `hf download` commands, saving
+`ByteDance/Ouro-1.4B` to `models/ouro` and `tomg-group-umd/huginn-0125` to
+`models/huginn`. The `hf` CLI is provided by the `huggingface-hub` dependency.
+Hugging Face handles caching and resumable downloads. The models use their current
+default revisions; no custom download manifest is required.
+
+Models occupy several GB on disk; a float32 checkpoint can be larger than its
+bfloat16 inference copy. Huginn parameters alone need roughly 7 GB in memory at
+bfloat16. Its full sequence logits, attention, and working memory need additional space.
+Use a larger GPU or CPU RAM for Huginn. The code uses one unpadded example at a
+time and disables the KV cache. Captured states are float32 on CPU; disk use grows
+as `examples × loops × sampled_positions × hidden_size × 4` bytes. Shards are NPY
+arrays so analysis can memory-map one loop without decompressing every loop.
+Estimate storage before a full-width sweep. Probe fitting loads one loop's
+selected positions into RAM at a time.
+
+## Small pipeline check
+
+The bundled corpus contains ten synthetic passages. It checks the pipeline and is
+too small to support research conclusions.
+
+```bash
+bash manifolds/run_word_wrap.sh ouro
+bash manifolds/run_word_wrap.sh huginn
+```
+
+The wrapper uses widths 20, 40, and 60, a maximum of 64 sampled token endpoints per
+example, and a 512-token limit. Outputs go to `results/wordwrap-<model>/`. Supply a
+new output directory for another run:
+
+```bash
+LOOPS=16 bash manifolds/run_word_wrap.sh huginn manifolds/data/smoke_corpus.txt results/huginn-16
+```
+
+## Research run
+
+Provide a UTF-8 `.txt` corpus with blank lines between documents, or a `.jsonl`
+file with one `{"id": "source-id", "text": "document prose"}` object per line.
+Use independent source documents, not adjacent fragments of the same article.
+Whitespace is normalized before wrapping. Duplicate normalized retained passages
+share an identity and are deduplicated. Document IDs are content hashes, so all
+width variants stay together in the train/test split.
+
+The default width sweep follows the paper: **15, 20, …, 150** characters. The
+paper's exact corpus and some sampling details are unavailable; the following are
+explicit choices of this adaptation.
+
+```bash
+python -m manifolds.data --corpus /path/to/prose.jsonl --output results/data.jsonl \
+    --widths 15:150:5 --max-documents 200 --max-characters 1200 --seed 42
+
+python -m manifolds.collect --model ouro --model-dir models/ouro \
+    --dataset results/data.jsonl --output results/ouro-4/states \
+    --loops 4 --device cuda --dtype bfloat16 --max-positions 64 --max-tokens 512
+
+python -m manifolds.analyze --run results/ouro-4/states \
+    --output results/ouro-4/analysis --rank 5 --min-lines 2 --seed 42
+
+python -m manifolds.collect --model huginn --model-dir models/huginn \
+    --dataset results/data.jsonl --output results/huginn-32/states \
+    --loops 32 --device cuda --dtype bfloat16 --max-positions 64 --max-tokens 512
+
+python -m manifolds.analyze --run results/huginn-32/states \
+    --output results/huginn-32/analysis --rank 5 --min-lines 2 --seed 42
+```
+
+Use `--device cpu --dtype float32` for CPU inference. A context exceeding
+`--max-tokens` or the model's limit raises an error; the collector never silently
+truncates and relabels a sequence. Shorten the source passages or raise the token
+limit to address this. An optional `--max-examples` applies a prefix of the dataset
+for debugging. For scientific runs, include enough distinct documents after that
+limit; analysis requires at least four.
+
+## What is measured
+
+1. **Character labels.** Fast-tokenizer character offsets locate each token's
+   endpoint in the original text. Count includes spaces and the current token.
+   Requested width, realized previous-line length, characters remaining, and
+   completed-line count are separate variables. Special tokens and tokens
+   containing newlines are excluded from geometry. Long words remain whole and
+   can exceed the width.
+2. **Behavior.** At observed word endpoints, logits at position `t` predict the
+   newline event after `t`. Newline probability sums all non-special tokens whose
+   decoded text starts with `\n`, including merged newline-plus-text tokens.
+   Top-1 event accuracy, newline recall, space recall, balanced accuracy, and an
+   always-space baseline are reported on held-out documents. This is next-token
+   behavior under teacher forcing, not whole-document generation accuracy.
+3. **States.** A removable forward hook captures the output of the last shared
+   transformer block once per complete loop. For Ouro this is before its outer
+   loop-boundary RMSNorm; for Huginn it is after the recurrent core and before the
+   terminal normalization/coda. This raw residual location is held fixed across
+   loops within a model. The two architectures have different normalization and
+   injection schemes; compare their trends without treating coordinates as shared.
+4. **Geometry.** Residuals are averaged by character count on training documents,
+   then PCA/SVD is applied to these equally weighted count means. A single PCA
+   basis fitted to pooled training count means gives consistent axes for loop
+   trajectories. Loop offsets can dominate this shared projection; use the saved
+   per-loop means/bases and spectra alongside the plot. Rank-five subspaces are
+   compared by mean principal angles. Participation ratio describes the spectrum
+   of count means; it is not an intrinsic-dimension estimate. Means pool widths
+   and previous-line lengths, so they describe marginal count-associated geometry.
+   Repeat with width-stratified datasets to test whether these variables confound
+   a discovered curve.
+5. **Probes.** Standardization and ridge fitting use training documents only;
+   evaluation uses held-out documents. Probes predict character count, characters
+   remaining, and realized previous-line length. Metadata-only probes (token
+   position, tokens in line, completed lines, observed previous-line length) are
+   reported as descriptive baselines. Their previous-length target is partly
+   supplied as input, so that baseline is not a discovery about model computation.
+
+Each loop is captured in a **single forward pass** at the requested total depth.
+Huginn's recurrent initialization is seeded once per example. Increasing its
+total depth does not reset initialization at intermediate loops. Ouro was trained
+at four loops; depths above four are extrapolation conditions.
+
+## Causal ablation
+
+The intervention command uses training-fitted count subspaces and held-out
+documents only. It mean-ablates the selected subspace at one specified loop and
+compares behavior with the unchanged model and equal-rank random orthonormal
+subspaces. See `python -m manifolds.intervene --help` for arguments. Random
+subspaces match rank; actual removed norms must also be inspected before making
+claims about specificity.
+
+```bash
+python -m manifolds.intervene --model ouro --model-dir models/ouro \
+    --dataset results/data.jsonl --analysis results/ouro-4/analysis \
+    --output results/ouro-4/intervention-loop-2 --loop 2
+```
+
+## Outputs and checks
+
+Collection writes `run.json`, `index.jsonl`, and one NumPy state shard
+per example. `run.json` records model provenance, dataset SHA-256, versions,
+sampling, depth, and seed. Failed/interrupted runs remain unusable by analysis;
+use a new directory when retrying. Analysis writes:
+
+- `metrics.json`: held-out behavior, probe scores, splits, spectra summaries, and
+  loop-to-loop subspace angles;
+- `count_manifolds.png`: count-mean curves in the shared PCA basis;
+- `loop_metrics.png`: subspace angles, held-out probes, and cumulative spectra;
+- `count_subspace_loop_*.npz`: training-fitted bases, centers, means, and count bins;
+- `shared_pca.npz`: the shared projection and its center.
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Tests use synthetic inputs and toy models and never download checkpoint weights.
+Validation against the pinned upstream implementations is documented in
+`VALIDATION.md`. Run actual pretrained checkpoints and inspect their behavior
+before drawing conclusions about counting manifolds.
