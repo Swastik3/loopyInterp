@@ -11,3 +11,4 @@ scikit-learn==1.5.2
 matplotlib==3.9.2
 jupyter
 ipywidgets
+pyarrow
