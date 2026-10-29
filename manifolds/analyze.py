@@ -12,12 +12,11 @@ import numpy as np
 from tqdm.auto import tqdm
 from scipy.linalg import subspace_angles
 from sklearn.decomposition import PCA
-from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_absolute_error, r2_score
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 
 from .summaries import document_split, load_count_means
+from .geometry import condition_means as count_means
+from .geometry import fit_subspace as fit_count_subspace
+from .geometry import probe_scores
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -33,65 +32,6 @@ def load_states(path: Path):
             yield archive["states"]
     else:
         raise ValueError(f"Unsupported state shard format: {path.name}")
-
-
-def count_means(
-    states: np.ndarray, counts: np.ndarray, minimum_samples: int
-) -> tuple[np.ndarray, np.ndarray]:
-    labels, frequencies = np.unique(counts, return_counts=True)
-    labels = labels[frequencies >= minimum_samples]
-    if len(labels) < 4:
-        raise ValueError(
-            "Fewer than four populated count bins. Collect more documents or lower --min-count-samples."
-        )
-    means = np.stack([states[counts == count].mean(axis=0) for count in labels])
-    return labels, means
-
-
-def fit_count_subspace(
-    means: np.ndarray, rank: int
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """The participation ratio describes the spectrum, not intrinsic dimension."""
-    centered = means - means.mean(axis=0)
-    _, singular_values, right_vectors = np.linalg.svd(centered, full_matrices=False)
-    tolerance = np.finfo(centered.dtype).eps * max(centered.shape) * singular_values[0]
-    supported_rank = int(np.count_nonzero(singular_values > tolerance))
-    if supported_rank < 1:
-        raise ValueError("Count means have zero variance.")
-    selected_rank = min(rank, supported_rank)
-    eigenvalues = singular_values**2
-    participation_ratio = float(eigenvalues.sum() ** 2 / np.square(eigenvalues).sum())
-    return (
-        right_vectors[:selected_rank].T,
-        eigenvalues / eigenvalues.sum(),
-        participation_ratio,
-    )
-
-
-def probe_scores(
-    features: np.ndarray,
-    target: np.ndarray,
-    train: np.ndarray,
-    test: np.ndarray,
-    alpha: float,
-) -> dict:
-    finite = np.isfinite(target)
-    fit_mask, evaluation_mask = train & finite, test & finite
-    if fit_mask.sum() < 3 or evaluation_mask.sum() < 2:
-        return {"status": "insufficient_samples"}
-    probe = make_pipeline(StandardScaler(), Ridge(alpha=alpha, solver="lsqr"))
-    probe.fit(features[fit_mask], target[fit_mask])
-    predictions = probe.predict(features[evaluation_mask])
-    truth = target[evaluation_mask]
-    # R² is undefined for constant targets; preserve that distinction in JSON.
-    r_squared = float(r2_score(truth, predictions)) if np.var(truth) > 0 else None
-    return {
-        "status": "ok",
-        "train_samples": int(fit_mask.sum()),
-        "test_samples": int(evaluation_mask.sum()),
-        "r2": r_squared,
-        "mae": float(mean_absolute_error(truth, predictions)),
-    }
 
 
 def behavior_summary(rows: list[dict]) -> dict:
@@ -129,6 +69,7 @@ def analyze(args: argparse.Namespace) -> None:
     run = json.loads((args.run / "run.json").read_text(encoding="utf-8"))
     if run["status"] != "complete":
         raise ValueError("Collection did not finish; choose a complete run.")
+    depth_count = len(run.get("depth_points", [])) or run["loops"]
     compact = run.get("storage_mode") == "compact"
     compact_labels, compact_means = None, None
     if compact:
@@ -140,7 +81,7 @@ def analyze(args: argparse.Namespace) -> None:
                     "Collect with --save-all-states to change filters or the split later."
                 )
         compact_labels, compact_means = load_count_means(
-            args.run / "count_summary.npz", run["loops"], args.min_count_samples
+            args.run / "count_summary.npz", depth_count, args.min_count_samples
         )
     entries = [
         json.loads(line)
@@ -239,7 +180,7 @@ def analyze(args: argparse.Namespace) -> None:
     args.output.mkdir(parents=True)
     means_by_loop, labels_by_loop, bases, spectra = [], [], [], []
     for loop_index in tqdm(
-        range(run["loops"]), desc="Analyzing geometry", unit="loop", dynamic_ncols=True
+        range(depth_count), desc="Analyzing geometry", unit="loop", dynamic_ncols=True
     ):
         states = None
         if compact:
@@ -251,7 +192,7 @@ def analyze(args: argparse.Namespace) -> None:
                     continue
                 with load_states(args.run / entry["shard"]) as shard_states:
                     if shard_states.ndim != 3 or shard_states.shape[:2] != (
-                        run["loops"],
+                        depth_count,
                         len(entry["positions"]),
                     ):
                         raise ValueError(
@@ -322,9 +263,9 @@ def analyze(args: argparse.Namespace) -> None:
         center=common_pca.mean_,
     )
     summary["shared_pca_variance_ratio"] = common_pca.explained_variance_ratio_.tolist()
-    angle_matrix = np.zeros((run["loops"], run["loops"]))
-    for left in range(run["loops"]):
-        for right in range(run["loops"]):
+    angle_matrix = np.zeros((depth_count, depth_count))
+    for left in range(depth_count):
+        for right in range(depth_count):
             angle_matrix[left, right] = np.degrees(
                 subspace_angles(bases[left], bases[right])
             ).mean()
@@ -345,10 +286,16 @@ def plot_results(
     summary: dict,
     spectra: list,
 ) -> None:
+    source = summary["source_run"]
+    depth_label = (
+        "Captured depth"
+        if source.get("capture_mode") == "blocks" or source["model"] == "standard"
+        else "Loop"
+    )
     figure = plt.figure(figsize=(10, 7))
     axis = figure.add_subplot(111, projection="3d")
     for loop, (counts, points) in enumerate(zip(labels, coordinates), 1):
-        axis.plot(*points.T, alpha=0.6, linewidth=1, label=f"Loop {loop}")
+        axis.plot(*points.T, alpha=0.6, linewidth=1, label=f"{depth_label} {loop}")
         colored = axis.scatter(
             *points.T,
             c=counts,
@@ -371,8 +318,8 @@ def plot_results(
     figure, axes = plt.subplots(1, 3, figsize=(15, 4))
     image = axes[0].imshow(angles, vmin=0, vmax=90, cmap="magma", origin="lower")
     axes[0].set(
-        xlabel="Loop (zero indexed)",
-        ylabel="Loop (zero indexed)",
+        xlabel=f"{depth_label} (zero indexed)",
+        ylabel=f"{depth_label} (zero indexed)",
         title="Mean principal angle",
     )
     figure.colorbar(image, ax=axes[0], label="Degrees")
@@ -382,7 +329,7 @@ def plot_results(
         axes[1].plot(loop_numbers, scores, marker=".", label=target.replace("_", " "))
     axes[1].axhline(0, color="gray", linewidth=0.8)
     axes[1].set(
-        xlabel="Loop", ylabel="Held-out R²", title="Document-held-out ridge probes"
+        xlabel=depth_label, ylabel="Held-out R²", title="Document-held-out ridge probes"
     )
     axes[1].legend(fontsize=7)
     if summary["source_run"].get("storage_mode") == "compact":
@@ -401,7 +348,7 @@ def plot_results(
             np.arange(1, min(20, len(spectrum)) + 1),
             np.cumsum(spectrum[:20]),
             alpha=0.6,
-            label=f"Loop {loop}",
+            label=f"{depth_label} {loop}",
         )
     axes[2].set(
         xlabel="Principal components",

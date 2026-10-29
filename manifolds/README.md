@@ -1,5 +1,10 @@
 # Word-wrap manifolds across recurrent loops
 
+For the shared experiment framework, weekday arithmetic, and standard-transformer
+comparisons, see [WEEKDAYS.md](WEEKDAYS.md). Both tasks use the same collection
+engine in `base.py` and geometry helpers in `geometry.py`. This page documents
+the word-wrap-specific preparation, measurements, and interventions.
+
 This experiment studies how Ouro and Huginn represent character position as the
 same transformer blocks run repeatedly. It adapts the character-count geometry
 experiment in [Anthropic's paper](https://transformer-circuits.pub/2025/linebreaks/index.html)

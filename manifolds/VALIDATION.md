@@ -57,3 +57,33 @@ handling, failure propagation, and LF line endings. Their Python entry points
 were tested directly. Windows/OneDrive occasionally held an output file briefly;
 atomic replacement now retries those sharing locks for a bounded interval and
 propagates persistent errors.
+
+
+## Shared manifold framework and weekdays (2026-10-29)
+
+The 71 existing offline checks pass after moving word-wrap inference into the
+shared collector and geometry routines into task-independent helpers. No new
+project test files or dependencies were added.
+
+Additional temporary integration checks, outside the project repository, cover:
+
+- Block and loop capture on tiny upstream Ouro and Huginn, plus ordinary layer
+  capture on tiny Hugging Face GPT2 and Llama implementations. Observation hooks
+  leave logits exactly unchanged and are removed after errors.
+- Word-wrap collection and analysis in compact/full and loop/block combinations
+  for both recurrent architectures. Compact and raw-state condition means agree
+  within floating-point tolerance.
+- Weekday collection and analysis with tiny Ouro, Huginn, and GPT2 in compact and
+  full storage modes. Compact/full conditional moments agree exactly.
+- Mixed single/multi-token candidate scoring against manually computed sequential
+  log probabilities on tiny Huginn and GPT2, including prefix reuse, candidate
+  ordering invariance, and context limits.
+- Deterministic 49/294-example generators, correct modular labels, balanced answer
+  classes, grouped paraphrases, and balanced fit/held-out factorial partitions.
+- Synthetic centroid geometry under rotation/scaling, variance reconstruction,
+  missing held-out conditions, rank bounds, and deterministic shared projections.
+
+These are interface and numerical checks with randomly initialized small models.
+They do not establish weekday accuracy or manifold structure in released weights.
+Bash execution remains unavailable locally; shell scripts were reviewed and their
+Python entry points exercised directly.
