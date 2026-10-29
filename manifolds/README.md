@@ -150,6 +150,15 @@ Huginn's recurrent initialization is seeded once per example. Increasing its
 total depth does not reset initialization at intermediate loops. Ouro was trained
 at four loops; depths above four are extrapolation conditions.
 
+## Explore saved results
+
+Open [explore_word_wrap.ipynb](explore_word_wrap.ipynb) in JupyterLab after a completed run.
+Set RUN_DIR to the result folder, then run the cells in order. The notebook shows
+newline behavior, held-out probes, count geometry, subspace angles, and individual
+token trajectories. Optional paths enable another-run comparisons and saved
+intervention results. It reads saved arrays without loading model weights and
+uses the existing NumPy and Matplotlib dependencies.
+
 ## Causal ablation
 
 The intervention command uses training-fitted count subspaces and held-out
