@@ -69,6 +69,31 @@ new output directory for another run:
 LOOPS=16 bash manifolds/run_word_wrap.sh huginn manifolds/data/smoke_corpus.txt results/huginn-16
 ```
 
+## Prepare WikiText
+
+With your Python environment activated, run this from the project root:
+
+```bash
+bash manifolds/setup_wikitext.sh
+```
+
+The script installs the Hugging Face CLI and PyArrow, downloads only WikiText-2's
+raw training shard, and creates `data/wikitext_prose.jsonl`. PyArrow is needed only
+for conversion. Once preparation finishes, run the experiment separately:
+
+```bash
+bash manifolds/run_word_wrap.sh ouro data/wikitext_prose.jsonl results/ouro-wikitext
+```
+
+The converter identifies
+article boundaries, removes heading rows and common list/table markup, repairs
+WikiText punctuation markers such as `@-@`, and samples one passage per article.
+Defaults are 200 passages, 600–1,000 characters each, with seed 42. It preserves
+article titles and the dataset source URL in the JSONL, and refuses to overwrite
+an existing output file. These passages are still an encyclopedia-domain corpus;
+the conversion does not claim to restore every detail of the original Wikipedia
+formatting. [WikiText dataset and licensing](https://huggingface.co/datasets/Salesforce/wikitext).
+
 ## Research run
 
 Provide a UTF-8 `.txt` corpus with blank lines between documents, or a `.jsonl`
