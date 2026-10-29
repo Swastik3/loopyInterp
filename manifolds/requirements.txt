@@ -1,0 +1,12 @@
+# Python 3.10-3.12; use the CUDA build of Torch appropriate for your GPU.
+torch==2.6.0
+transformers==4.55.4
+huggingface-hub==0.34.4
+tokenizers==0.21.4
+safetensors==0.6.2
+numpy==1.26.4
+scikit-learn==1.5.2
+matplotlib==3.9.2
+tqdm>=4.66,<5
+jupyter
+ipywidgets

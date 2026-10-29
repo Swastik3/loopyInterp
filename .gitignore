@@ -218,3 +218,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local manifold checkpoints and generated plots
+/manifolds/models/
+/manifolds/results/
