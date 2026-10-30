@@ -6,6 +6,9 @@ plus a calendar-date experiment, model loading, recurrent hooks, and PCA
 plotting. The reference-derived builders preserve its prompts, labels,
 filtering, and sampling rules.
 
+`viewer.py` contains the interactive HTML exporter and its standalone JSON CLI.
+It needs NumPy and Plotly, without Torch, Transformers, or model checkpoints.
+
 From the repository root, in an activated Python 3.10–3.12 environment:
 
 ```bash
@@ -95,6 +98,34 @@ the plotted label. `pca.explained_variance_ratio` retains unrounded fractions;
 `run` records the checkpoint path, loop count, capture mode, dtype, device,
 token limit, and seed. No full-dimensional hidden states are included.
 
+## Interactive browser view
+
+`manifold.py` saves PNG, GIF, and JSON only. Run `viewer.py` manually to create
+`view_<name>.html` from a saved PCA JSON file, beside its other results.
+Download the HTML from Nexus and open it in a browser. It includes Plotly and
+the plotted data, so viewing requires no server, notebook, tunnel, or internet.
+It is larger than the JSON because it includes the plotting library.
+
+Drag to rotate; scroll to zoom. Use the toolbar for pan and camera reset.
+Hover over a point for its prompt, all labels, and captured depth. The slider
+selects a depth or **All depths**; **Play** advances through depths and **Pause**
+stops playback. In the all-depths view, click legend entries to hide/show loops.
+PCA axes, coordinate limits, and color ranges stay fixed; changing depth keeps
+the current camera angle. The top three variance percentages appear in the title.
+The interactive view displays individual points without the static plots' mean lines.
+
+Create viewers from existing JSON files without loading a model or fitting PCA:
+
+```bash
+python manifolds/viewer.py manifolds/results/huginn/pca_date.json
+python manifolds/viewer.py manifolds/results/huginn/pca_days.json manifolds/results/huginn/pca_age.json
+```
+
+The HTML is written beside each JSON by default. `--output` selects another
+parent directory, with model subfolders added as usual. `--label month` can
+recolor an existing date JSON using its saved month labels. Existing HTML is
+protected, so choose a different `--output` when regenerating a viewer.
+
 Defaults: Ouro 4 loops, Huginn 32 loops. Loop capture observes the last shared
 block's raw output, before outer normalization. Huginn's prelude and coda are
 not captured. `--capture blocks` captures every shared block within each loop.
@@ -114,6 +145,7 @@ Ouro/Huginn load their custom model code.
 
 Results are grouped by model (`results/ouro/`, `results/huginn/`, or
 `results/standard/`), with flat PNG, GIF, and JSON files inside each model folder.
+Manually generated HTML viewers also live in these model folders.
 No per-experiment subdirectories are created. Raw activations stay in CPU RAM and are released after each experiment
 is saved. Memory scales with
 `depths × prompts × hidden size × 4` bytes, plus PCA working memory; the larger
