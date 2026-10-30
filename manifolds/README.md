@@ -1,92 +1,122 @@
 # Manifold plots
 
-One file, `manifold.py`, contains prompt builders, model loading, hooks, and PCA
-plotting. It follows the prompt/label pattern in
-[Goodfire's data.py](https://github.com/goodfire-ai/sae-manifold/blob/main/data.py).
-Activations stay in CPU memory. Only PNG plots are saved; there are no activation
-caches, dataset files, probes, or train/test splits.
+`manifold.py` contains all eight dataset builders from
+[Goodfire's data.py](https://github.com/goodfire-ai/sae-manifold/blob/main/data.py),
+plus model loading, recurrent hooks, and PCA plotting. Prompts, labels, source
+datasets, row order, filtering, and sample limits match that reference. The
+custom weekday-arithmetic experiment has been removed.
 
-From the repository root, in an activated Python 3.10-3.12 environment:
+From the repository root, in an activated Python 3.10–3.12 environment:
 
 ```bash
 python -m pip install -r manifolds/requirements.txt
 bash manifolds/download_models.sh
-python manifolds/manifold.py --model ouro --manifold weekdays
-python manifolds/manifold.py --model huginn --manifold weekdays
+python manifolds/manifold.py --model ouro --manifold all
+python manifolds/manifold.py --model huginn --manifold days
 ```
 
-The download script uses two Hugging Face CLI commands. Checkpoints are saved
-under `manifolds/models/`; the experiment never downloads models automatically.
-Custom checkpoint code is loaded for Ouro/Huginn. Use `--model-dir` to reuse
-checkpoints stored elsewhere instead of downloading another copy.
-
-## Experiments
-
-| Name | Prompts | Default label |
-| --- | ---: | --- |
-| `weekdays` | 294 arithmetic questions: start day + offset | Resulting weekday |
-| `days` | 56 weekday/time-of-day descriptions, like the reference | Weekday in the prompt |
-| `age` | 99 descriptions | Age, 1-99 |
-| `temperature` | 150 descriptions | Fahrenheit, -30 to 119 |
-| `years` | 200 descriptions | Year, 1800-1999 |
-
-`days`, `age`, `temperature`, and `years` are concept-representation controls:
-their labeled quantity appears in the prompt. `weekdays` requires computing an
-answer that is not appended to the prompt. The script measures geometry, not
-answer accuracy. These labels do not guarantee any particular manifold shape.
-
-Run several experiments while loading the model once:
+Omitting `--manifold` runs all eight experiments. Select several to load the
+model once:
 
 ```bash
-python manifolds/manifold.py --model ouro --manifold weekdays days age
-python manifolds/manifold.py --model huginn --manifold all
+python manifolds/manifold.py --model huginn --manifold days age temperature
 ```
 
-Add another experiment by writing a builder returning `(prompts, labels)` and
-registering its function and default label in `EXPERIMENTS`.
+## Reference datasets
+
+| Name | Source and selection | Available labels (default first) |
+| --- | --- | --- |
+| `colors` | `burkelibbey/colors`; every tenth row; HLS lightness and saturation each within [0.2, 0.8] | `hue`, `lightness`, `saturation`, `hex` |
+| `age` | Ages 1–99; exact reference wording, including the trailing space | `age` |
+| `temperature` | Fahrenheit −30 through 119 | `fahrenheit`, `celsius` |
+| `geography` | `jamescalam/world-cities-geo`; every third row | `continent`, `latitude`, `longitude`, `country`, `region` |
+| `days` | 7 weekdays × 8 times of day; 56 prompts | `day_idx`, `day`, `time_idx`, `time` |
+| `years` | Years 1800–1998; 199 prompts, matching the reference's actual exclusive endpoint | `year`, `decade_digit`, `decade` |
+| `formality` | `osyvokon/pavlick-formality-scores`, training split; first 1000 valid sentences | `formality` |
+| `sent_length` | WikiText-103 raw training split; first 5000 unique sentences satisfying the reference's splitting and 3–80 whitespace-word filter | `n_tokens`, `n_chars` |
+
+`n_tokens` counts whitespace-separated words, not model tokenizer tokens.
+Geography prompts contain coordinates and end with “are in the country of”,
+exactly as in the reference. Labels describe the input examples; the script
+does not evaluate answer accuracy or assume that a manifold exists.
+
+Use `--label` to select another label:
+
+```bash
+python manifolds/manifold.py --model ouro --manifold geography --label country
+python manifolds/manifold.py --model ouro --manifold days --label time_idx
+```
+
+External datasets stream in their original order, without saving full dataset
+copies. Hugging Face may store dataset metadata under `manifolds/data/`.
+Internet access is required for those four experiments. Raw activations are
+not cached. The training split is only the source of inputs;
+there is no model training, probe fitting, or train/test experiment split.
 
 ## Plots and capture
 
 ```text
-manifolds/results/huginn-32-loops/weekdays/
-  all_loops.png         # Every loop overlaid
-  separate_loops.png    # Every loop in its own panel
+manifolds/results/
+  all_days.png         # Every depth overlaid
+  sep_days.png         # Every depth in its own panel
+  depth_days.gif       # One depth per frame, advancing in capture order
+  pca_days.json        # PCA points, prompts, labels, and run metadata
+  all_colors.png
+  sep_colors.png
+  depth_colors.gif
+  pca_colors.json
 ```
 
-At every captured depth, hooks observe the last prompt token. Each dot is one
-prompt's raw activation, projected into a shared three-dimensional PCA basis
-fitted across all captured depths. Dots are colored by the selected label; lines
-connect label-conditioned means in label order. Cyclic weekday lines are closed
-by the plotting code, not by a circle-detection algorithm. Line colors in the
-overlay distinguish depths. Both figures use identical axes and viewpoints.
+Each point is one prompt's last-token activation in a shared three-dimensional
+PCA basis fitted across all captured depths. The PNGs and GIF use identical axes,
+limits, and viewpoints, so the animation does not refit PCA between frames.
+The top three explained-variance percentages appear on every figure, rounded
+to one decimal place. The GIF advances one depth every half second and repeats.
+Point colors show the selected label. For numeric labels, lines
+connect label-conditioned means in label order; weekday lines are explicitly
+closed. These lines are drawing aids, not evidence of learned circles. For
+categorical labels, the overlay shows depth-colored crosses at category means
+and does not connect categories in an arbitrary order. The legend samples at
+most seven label values.
 
-PCA explained variance is printed in the terminal. The projection can hide
-structure, and shifts between loops can dominate its axes. Coordinates from
-separately run models are not aligned with each other.
+PCA explained variance is also printed in the terminal. Between-loop shifts can
+dominate the projection. Coordinates from separate model runs are not aligned.
+
+`pca_<name>.json` stores `points[depth][prompt][component]` in the same shared
+PCA coordinates as the figures. `depth_names` gives the capture order; `prompts`
+and `labels` align with the prompt index at every depth. All reference labels
+are retained, including those not used for coloring. `color_label` identifies
+the plotted label. `pca.explained_variance_ratio` retains unrounded fractions;
+`run` records the checkpoint path, loop count, capture mode, dtype, device,
+token limit, and seed. No full-dimensional hidden states are included.
 
 Defaults: Ouro 4 loops, Huginn 32 loops. Loop capture observes the last shared
 block's raw output, before outer normalization. Huginn's prelude and coda are
-not captured. Use `--capture blocks` for every shared block within each loop.
-Standard models capture every layer in `model.layers` or `transformer.h`; other
-compatible layouts can supply `--layers-path`. Architecture boundaries and
-normalization differ, so a loop is not equivalent to a single ordinary layer.
+not captured. `--capture blocks` captures every shared block within each loop.
+Standard models capture every layer in `model.layers` or `transformer.h`;
+other compatible layouts can supply `--layers-path`. Architecture boundaries
+and normalization differ, so a loop is not equivalent to one ordinary layer.
 
 ```bash
-python manifolds/manifold.py --model huginn --loops 16 --manifold weekdays
-python manifolds/manifold.py --model ouro --capture blocks --manifold weekdays
-python manifolds/manifold.py --model standard --model-dir /path/to/checkpoint --manifold weekdays
-python manifolds/manifold.py --model ouro --device cpu --dtype float32 --manifold days
+python manifolds/manifold.py --model huginn --loops 16 --manifold days
+python manifolds/manifold.py --model ouro --capture blocks --manifold age
+python manifolds/manifold.py --model standard --model-dir /path/to/checkpoint --manifold days
 ```
 
-All output paths must stay within `manifolds/`. Existing plots are not replaced;
-choose another run folder when repeating the same settings:
+The downloader saves checkpoints under `manifolds/models/`. Use `--model-dir`
+to reuse checkpoints elsewhere. Model inference uses local checkpoints;
+Ouro/Huginn load their custom model code.
+
+Results are flat PNG, GIF, and JSON files; no per-experiment subdirectories are
+created. Raw activations stay in CPU RAM and are released after each experiment
+is saved. Memory scales with
+`depths × prompts × hidden size × 4` bytes, plus PCA working memory; the larger
+reference datasets can require several GB. Inference processes one prompt at
+a time without KV caching. Progress uses `tqdm.auto`.
+
+All output paths must stay within `manifolds/`. Existing results are protected;
+use a separate output directory for another model or repeated run:
 
 ```bash
-python manifolds/manifold.py --model huginn --manifold weekdays --output manifolds/results/huginn-repeat
+python manifolds/manifold.py --model huginn --manifold days --output manifolds/results_huginn
 ```
-
-The forward uses inference mode, one prompt at a time, without KV caching.
-Selected states move immediately to CPU and are discarded after each experiment
-is plotted. CPU RAM scales with `depths × prompts × hidden size × 4` bytes,
-plus PCA working memory. Progress uses `tqdm.auto`. No pretrained weights are
-bundled with this branch.

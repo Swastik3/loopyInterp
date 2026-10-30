@@ -222,3 +222,4 @@ __marimo__/
 # Local manifold checkpoints and generated plots
 /manifolds/models/
 /manifolds/results/
+/manifolds/data/

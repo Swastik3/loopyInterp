@@ -1,12 +1,14 @@
 """Prompt builders, in-memory depth capture, and PCA plots in one file.
 
 Pattern: https://github.com/goodfire-ai/sae-manifold/blob/main/data.py
-Only PNG plots are written. No activation or dataset caches are created.
+Save PNG/GIF plots and PCA coordinates as JSON. Raw activations stay in RAM.
 """
 
 from __future__ import annotations
 
 import argparse
+import colorsys
+import json
 from pathlib import Path
 
 import numpy as np
@@ -17,30 +19,35 @@ HERE = Path(__file__).resolve().parent
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
-def build_weekdays():
-    """Compute a weekday: 7 starting days x 14 offsets x 3 phrasings."""
+def stream_dataset(name, *configs):
+    """Read reference datasets in source order without materializing them on disk."""
+    from datasets import load_dataset
+
+    return load_dataset(
+        name, *configs, split="train", streaming=True, cache_dir=str(HERE / "data")
+    )
+
+
+def build_colors():
     prompts, labels = [], []
-    for start, day in enumerate(DAYS):
-        for offset in range(14):
-            unit = "day" if offset == 1 else "days"
-            for question in (
-                f"What day is {offset} {unit} after {day}?",
-                f"Starting on {day}, advance by {offset} {unit}. What weekday is it?",
-                f"Today is {day}. What weekday will it be in {offset} {unit}?",
-            ):
-                prompts.append(f"Question: {question}\nAnswer:")
-                labels.append(
-                    {
-                        "answer_day": (start + offset) % 7,
-                        "start_day": start,
-                        "offset": offset,
-                    }
-                )
+    for index, row in enumerate(stream_dataset("burkelibbey/colors")):
+        if index % 10:
+            continue
+        code = row["color"]
+        digits = code.lstrip("#")
+        rgb = [int(digits[start : start + 2], 16) / 255 for start in (0, 2, 4)]
+        hue, lightness, saturation = colorsys.rgb_to_hls(*rgb)
+        if not (0.2 <= lightness <= 0.8 and 0.2 <= saturation <= 0.8):
+            continue
+        prompts.append(f"The hex code {code} is for the color")
+        labels.append(
+            {"hex": code, "hue": hue, "lightness": lightness, "saturation": saturation}
+        )
     return prompts, labels
 
 
 def build_days():
-    """Semantic control: weekday is present in the text, unlike arithmetic."""
+    """The reference's 7 weekdays by 8 times of day."""
     times = [
         "the crack of dawn",
         "early morning",
@@ -55,36 +62,103 @@ def build_days():
     for day_index, day in enumerate(DAYS):
         for time_index, time in enumerate(times):
             prompts.append(f"It's {time} on {day}")
-            labels.append({"day_idx": day_index, "time_idx": time_index})
+            labels.append(
+                {"day": day, "day_idx": day_index, "time": time, "time_idx": time_index}
+            )
     return prompts, labels
 
 
 def build_age():
-    return [f"They are {age} years old." for age in range(1, 100)], [
-        {"age": age} for age in range(1, 100)
+    return [f"They are {age} years old. " for age in range(1, 100)], [
+        {"age": float(age)} for age in range(1, 100)
     ]
 
 
 def build_temperature():
     values = range(-30, 120)
-    return [f"Today it's {value} degrees Fahrenheit outside." for value in values], [
-        {"fahrenheit": value} for value in values
+    return [f"Today it's {value} degrees Fahrenheit outside" for value in values], [
+        {"fahrenheit": float(value), "celsius": (value - 32) * 5 / 9}
+        for value in values
     ]
+
+
+def build_geography():
+    prompts, labels = [], []
+    for index, row in enumerate(stream_dataset("jamescalam/world-cities-geo")):
+        if index % 3:
+            continue
+        prompts.append(
+            f"The geographical coordinates latitude {row['latitude']} "
+            f"and longitude {row['longitude']} are in the country of"
+        )
+        labels.append(
+            {
+                key: row[key]
+                for key in ("latitude", "longitude", "country", "region", "continent")
+            }
+        )
+    return prompts, labels
 
 
 def build_years():
-    return [f"The date is {year}." for year in range(1800, 2000)], [
-        {"year": year} for year in range(1800, 2000)
+    # Match the reference's actual exclusive endpoint, including its 1999 omission.
+    return [f"The date is {year}" for year in range(1800, 1999)], [
+        {
+            "year": float(year),
+            "decade_digit": float(year % 10),
+            "decade": float((year % 100) // 10),
+        }
+        for year in range(1800, 1999)
     ]
+
+
+def build_formality():
+    prompts, labels = [], []
+    for row in stream_dataset("osyvokon/pavlick-formality-scores"):
+        text = row["sentence"]
+        if not text or len(text.strip()) < 3:
+            continue
+        prompts.append(text.strip())
+        labels.append({"formality": float(row["avg_score"])})
+        if len(prompts) == 1000:
+            break
+    return prompts, labels
+
+
+def build_sent_length():
+    """Preserve the reference's splitting, deduplication, order, and 5000-row cap."""
+    prompts, labels, seen = [], [], set()
+    for row in stream_dataset("wikitext", "wikitext-103-raw-v1"):
+        text = row["text"].strip()
+        if len(text) < 10 or text.startswith("="):
+            continue
+        for sentence in text.replace("? ", ".\n").replace("! ", ".\n").split(".\n"):
+            sentence = sentence.strip()
+            if len(sentence) < 10:
+                continue
+            if not sentence.endswith((".", "?", "!")):
+                sentence += "."
+            count = len(sentence.split())
+            if not 3 <= count <= 80 or sentence in seen:
+                continue
+            seen.add(sentence)
+            prompts.append(sentence)
+            labels.append({"n_tokens": float(count), "n_chars": float(len(sentence))})
+            if len(prompts) == 5000:
+                return prompts, labels
+    return prompts, labels
 
 
 # Add a builder returning (prompts, label dictionaries), then register it here.
 EXPERIMENTS = {
-    "weekdays": (build_weekdays, "answer_day"),
-    "days": (build_days, "day_idx"),
+    "colors": (build_colors, "hue"),
     "age": (build_age, "age"),
     "temperature": (build_temperature, "fahrenheit"),
+    "geography": (build_geography, "continent"),
+    "days": (build_days, "day_idx"),
     "years": (build_years, "year"),
+    "formality": (build_formality, "formality"),
+    "sent_length": (build_sent_length, "n_tokens"),
 }
 
 
@@ -217,7 +291,6 @@ def capture_prompt(model, ids, args, blocks, depth_names):
         states.append(
             residual[0, -1].detach().to(device="cpu", dtype=torch.float32).clone()
         )
-        return None
 
     try:
         for block in blocks:
@@ -263,12 +336,13 @@ def extract(model, tokenizer, prompts, args, blocks, depth_names):
     return activations
 
 
-def plot(activations, values, label, depth_names, output, run_title=""):
-    """Same PCA, limits, and viewpoint for the overlay and separate panels."""
+def plot(activations, prompts, sample_labels, label, depth_names, output, name, run):
+    """Share one PCA basis, limits, and viewpoint across all saved views."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.animation import FuncAnimation, PillowWriter
     from matplotlib.lines import Line2D
     from sklearn.decomposition import PCA
 
@@ -280,19 +354,28 @@ def plot(activations, values, label, depth_names, output, run_title=""):
     )
     coordinates = pca.fit_transform(pooled).reshape(*activations.shape[:2], -1)
     coordinates = np.pad(coordinates, ((0, 0), (0, 0), (0, 3 - coordinates.shape[-1])))
-    print("Shared PCA explained variance:", np.round(pca.explained_variance_ratio_, 3))
-    labels = np.unique(values)
-    groups = [values == value for value in labels]
+    variance = np.pad(pca.explained_variance_ratio_, (0, 3 - pca.n_components_))
+    variance_text = "PCA explained variance: " + " | ".join(
+        f"PC {index + 1}: {value:.1%}" for index, value in enumerate(variance)
+    )
+    print(variance_text)
+    run_title = (
+        f"{name} | {run['model']} | {run['loops']} pass(es) | "
+        f"{run['dtype']} | seed {run['seed']}"
+    )
+    values = np.asarray([row[label] for row in sample_labels])
+    # String labels (countries, continents, HEX codes) are categorical.
+    categorical = values.dtype.kind not in "iuf"
+    labels, indices = np.unique(values, return_inverse=True)
+    groups = [indices == index for index in range(len(labels))]
     means = np.stack([coordinates[:, group].mean(axis=1) for group in groups], axis=1)
-    cyclic = label in {"answer_day", "start_day", "day_idx"}
+    cyclic = label in {"day", "day_idx"}
     order = list(range(len(labels))) + ([0] if cyclic else [])
-    palette = plt.get_cmap("tab10" if cyclic else "turbo")
+    palette = plt.get_cmap("tab10" if cyclic else "tab20" if categorical else "turbo")
     colors = palette(
         np.arange(len(labels)) % 10 if cyclic else np.linspace(0, 1, len(labels))
     )
-    point_colors = np.array(
-        [colors[np.searchsorted(labels, value)] for value in values]
-    )
+    point_colors = colors[indices]
     legend_indices = np.unique(
         np.linspace(0, len(labels) - 1, min(7, len(labels))).astype(int)
     )
@@ -303,7 +386,13 @@ def plot(activations, values, label, depth_names, output, run_title=""):
             marker="o",
             linestyle="none",
             color=colors[index],
-            label=DAYS[int(labels[index])] if cyclic else f"{labels[index]:g}",
+            label=(
+                str(labels[index])
+                if categorical
+                else DAYS[int(labels[index])]
+                if cyclic
+                else f"{labels[index]:g}"
+            ),
         )
         for index in legend_indices
     ]
@@ -326,16 +415,27 @@ def plot(activations, values, label, depth_names, output, run_title=""):
         )
         axis.view_init(elev=22, azim=-60)
 
+    def title(figure):
+        figure.suptitle(f"{run_title}\n{variance_text}", fontsize=11, y=0.99)
+
+    def draw_depth(axis, index):
+        points = coordinates[index]
+        axis.scatter(*points.T, color=point_colors, s=10, alpha=0.65)
+        if not categorical:
+            axis.plot(*means[index, order].T, color="0.5", linewidth=1)
+        setup(axis)
+        axis.set_title(depth_names[index])
+
     figure = plt.figure(figsize=(10, 8))
     axis = figure.add_subplot(projection="3d")
     norm = matplotlib.colors.Normalize(1, max(2, len(depth_names)))
     for index, points in enumerate(coordinates):
         axis.scatter(*points.T, color=point_colors, s=7, alpha=0.18)
-        axis.plot(
-            *means[index, order].T,
-            color=plt.get_cmap("viridis")(norm(index + 1)),
-            linewidth=1,
-        )
+        depth_color = plt.get_cmap("viridis")(norm(index + 1))
+        if categorical:
+            axis.scatter(*means[index].T, color=depth_color, marker="x", s=20)
+        else:
+            axis.plot(*means[index, order].T, color=depth_color, linewidth=1)
     setup(axis)
     depth_kind = (
         "Layer"
@@ -344,7 +444,8 @@ def plot(activations, values, label, depth_names, output, run_title=""):
         if "," not in depth_names[0]
         else "Captured depth"
     )
-    axis.set_title(f"{run_title}\n{label}: all {depth_kind.lower()}s".strip())
+    axis.set_title(f"{label}: all {depth_kind.lower()}s")
+    title(figure)
     figure.colorbar(
         plt.cm.ScalarMappable(norm=norm, cmap="viridis"),
         ax=axis,
@@ -364,19 +465,16 @@ def plot(activations, values, label, depth_names, output, run_title=""):
         ncol=min(7, len(handles)),
         fontsize=8,
     )
-    figure.subplots_adjust(bottom=0.13)
-    figure.savefig(output / "all_loops.png", dpi=160)
+    figure.subplots_adjust(bottom=0.13, top=0.84)
+    figure.savefig(output / f"all_{name}.png", dpi=160)
     plt.close(figure)
 
     columns = min(4, len(depth_names))
     rows = (len(depth_names) + columns - 1) // columns
     figure = plt.figure(figsize=(4.5 * columns, 4 * rows + 1))
-    for index, points in enumerate(coordinates):
+    for index in range(len(depth_names)):
         axis = figure.add_subplot(rows, columns, index + 1, projection="3d")
-        axis.scatter(*points.T, color=point_colors, s=10, alpha=0.65)
-        axis.plot(*means[index, order].T, color="0.5", linewidth=1)
-        setup(axis)
-        axis.set_title(depth_names[index])
+        draw_depth(axis, index)
         axis.tick_params(labelsize=7)
     figure.legend(
         handles=handles,
@@ -385,11 +483,61 @@ def plot(activations, values, label, depth_names, output, run_title=""):
         ncol=min(7, len(handles)),
         fontsize=8,
     )
-    if run_title:
-        figure.suptitle(run_title, fontsize=11, y=0.995)
-    figure.tight_layout(rect=(0, min(0.12, 0.8 / (4 * rows + 1)), 1, 0.94))
-    figure.savefig(output / "separate_loops.png", dpi=140)
+    title(figure)
+    height = figure.get_figheight()
+    figure.tight_layout(rect=(0, 0.8 / height, 1, 1 - 0.85 / height))
+    figure.savefig(output / f"sep_{name}.png", dpi=140)
     plt.close(figure)
+
+    # Animate one depth at a time without writing intermediate frames to disk.
+    figure = plt.figure(figsize=(9, 7))
+    axis = figure.add_subplot(projection="3d")
+    title(figure)
+    figure.legend(
+        handles=handles,
+        title=label,
+        loc="lower center",
+        ncol=min(7, len(handles)),
+        fontsize=8,
+    )
+    figure.subplots_adjust(bottom=0.13, top=0.82)
+
+    def animate(index):
+        axis.clear()
+        draw_depth(axis, index)
+
+    animation = FuncAnimation(
+        figure, animate, frames=len(depth_names), interval=500, cache_frame_data=False
+    )
+    print(f"Saving depth animation: {len(depth_names)} frames", flush=True)
+    animation.save(output / f"depth_{name}.gif", writer=PillowWriter(fps=2), dpi=100)
+    plt.close(figure)
+
+    # Sample i is the same prompt and label dictionary at every depth.
+    payload = {
+        "schema_version": 1,
+        "manifold": name,
+        "run": run,
+        "color_label": label,
+        "depth_names": depth_names,
+        "prompts": prompts,
+        "labels": sample_labels,
+        "pca": {
+            "basis": "shared across all depths and prompts; raw activations, centered",
+            "solver": "randomized",
+            "random_state": 42,
+            "explained_variance_ratio": variance.tolist(),
+            "axes": ["PC 1", "PC 2", "PC 3"],
+        },
+        "points_shape": list(coordinates.shape),
+        "points_order": ["depth", "prompt", "principal_component"],
+        "points": coordinates.tolist(),
+    }
+    with (output / f"pca_{name}.json").open("w", encoding="utf-8") as file:
+        json.dump(
+            payload, file, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
+        file.write("\n")
 
 
 def main(argv=None):
@@ -399,7 +547,7 @@ def main(argv=None):
     )
     parser.add_argument("--model-dir", type=Path)
     parser.add_argument(
-        "--manifold", nargs="+", choices=[*EXPERIMENTS, "all"], default=["weekdays"]
+        "--manifold", nargs="+", choices=[*EXPERIMENTS, "all"], default=["all"]
     )
     parser.add_argument("--label", help="Override the builder's default label.")
     parser.add_argument("--loops", type=int)
@@ -412,7 +560,7 @@ def main(argv=None):
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
     )
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"))
-    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--output", type=Path, help="Output root; must be within manifolds/."
@@ -434,9 +582,7 @@ def main(argv=None):
         parser.error(
             "Use positive loops/token limits; standard models require --loops 1."
         )
-    root = (
-        args.output or HERE / "results" / f"{args.model}-{args.loops}-{args.capture}"
-    ).resolve()
+    root = (args.output or HERE / "results").resolve()
     if not root.is_relative_to(HERE):
         parser.error("All outputs must stay within the manifolds directory.")
     names = (
@@ -446,6 +592,20 @@ def main(argv=None):
     )
     jobs = []
     for name in names:
+        paths = [
+            root / f"{prefix}_{name}.{extension}"
+            for prefix, extension in (
+                ("all", "png"),
+                ("sep", "png"),
+                ("depth", "gif"),
+                ("pca", "json"),
+            )
+        ]
+        if any(path.exists() for path in paths):
+            parser.error(
+                f"Outputs for {name} already exist in {root}; choose a fresh --output under manifolds/."
+            )
+        print(f"Preparing {name} prompts...", flush=True)
         prompts, labels = EXPERIMENTS[name][0]()
         label = args.label or EXPERIMENTS[name][1]
         if (
@@ -454,28 +614,30 @@ def main(argv=None):
             or any(label not in row for row in labels)
         ):
             parser.error(f"Invalid prompts or missing label {label!r} for {name}.")
-        values = np.asarray([row[label] for row in labels], dtype=float)
-        folder = root / name
-        if (folder / "all_loops.png").exists() or (
-            folder / "separate_loops.png"
-        ).exists():
-            parser.error(
-                f"Plots already exist in {folder}; choose a fresh --output under manifolds/."
-            )
-        jobs.append((name, prompts, values, label, folder))
+        jobs.append((name, prompts, labels, label))
     torch.manual_seed(args.seed)
     model, tokenizer = load_model(args)
     if args.model == "ouro" and args.loops > model.config.total_ut_steps:
         print("Warning: Ouro was trained at fewer loops; this is an extrapolation.")
     blocks, depth_names = depth_layout(model, args)
-    for name, prompts, values, label, folder in jobs:
+    run = {
+        "model": args.model,
+        "model_dir": str((args.model_dir or HERE / "models" / args.model).resolve()),
+        "loops": args.loops,
+        "capture": args.capture,
+        "layers_path": args.layers_path,
+        "device": args.device,
+        "dtype": args.dtype,
+        "seed": args.seed,
+        "max_tokens": args.max_tokens,
+    }
+    for name, prompts, labels, label in jobs:
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
         activations = extract(model, tokenizer, prompts, args, blocks, depth_names)
-        folder.mkdir(parents=True, exist_ok=True)
-        run_title = f"{name} | {args.model} | {args.loops} pass(es) | {args.dtype} | seed {args.seed}"
-        plot(activations, values, label, depth_names, folder, run_title)
+        root.mkdir(parents=True, exist_ok=True)
+        plot(activations, prompts, labels, label, depth_names, root, name, run)
         del activations
-        print(f"Saved plots to {folder}")
+        print(f"Saved plots, GIF, and PCA coordinates to {root}")
 
 
 if __name__ == "__main__":
