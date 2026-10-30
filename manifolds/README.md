@@ -1,10 +1,10 @@
 # Manifold plots
 
-`manifold.py` contains all eight dataset builders from
+`manifold.py` contains dataset builders based on
 [Goodfire's data.py](https://github.com/goodfire-ai/sae-manifold/blob/main/data.py),
-plus model loading, recurrent hooks, and PCA plotting. Prompts, labels, source
-datasets, row order, filtering, and sample limits match that reference. The
-custom weekday-arithmetic experiment has been removed.
+plus a calendar-date experiment, model loading, recurrent hooks, and PCA
+plotting. The reference-derived builders preserve its prompts, labels,
+filtering, and sampling rules.
 
 From the repository root, in an activated Python 3.10–3.12 environment:
 
@@ -15,7 +15,7 @@ python manifolds/manifold.py --model ouro --manifold all
 python manifolds/manifold.py --model huginn --manifold days
 ```
 
-Omitting `--manifold` runs all eight experiments. Select several to load the
+Omitting `--manifold` runs all registered experiments. Select several to load the
 model once:
 
 ```bash
@@ -31,11 +31,10 @@ python manifolds/manifold.py --model huginn --manifold days age temperature
 | `temperature` | Fahrenheit −30 through 119 | `fahrenheit`, `celsius` |
 | `geography` | `jamescalam/world-cities-geo`; every third row | `continent`, `latitude`, `longitude`, `country`, `region` |
 | `days` | 7 weekdays × 8 times of day; 56 prompts | `day_idx`, `day`, `time_idx`, `time` |
+| `date` | All 365 dates, January 1 through December 31, excluding February 29 | `day_of_year`, `month`, `month_name`, `day` |
 | `years` | Years 1800–1998; 199 prompts, matching the reference's actual exclusive endpoint | `year`, `decade_digit`, `decade` |
 | `formality` | `osyvokon/pavlick-formality-scores`, training split; first 1000 valid sentences | `formality` |
-| `sent_length` | WikiText-103 raw training split; first 5000 unique sentences satisfying the reference's splitting and 3–80 whitespace-word filter | `n_tokens`, `n_chars` |
 
-`n_tokens` counts whitespace-separated words, not model tokenizer tokens.
 Geography prompts contain coordinates and end with “are in the country of”,
 exactly as in the reference. Labels describe the input examples; the script
 does not evaluate answer accuracy or assume that a manifold exists.
@@ -45,18 +44,24 @@ Use `--label` to select another label:
 ```bash
 python manifolds/manifold.py --model ouro --manifold geography --label country
 python manifolds/manifold.py --model ouro --manifold days --label time_idx
+python manifolds/manifold.py --model huginn --manifold date
+python manifolds/manifold.py --model huginn --manifold date --label month --output manifolds/results_date_month
 ```
+
+`date` uses prompts such as `The date is January 1`. No year is included.
+`day_of_year` runs from 1 to 365, `month` from 1 to 12, and `day` from 1 to 31
+as appropriate for each month. These labels are also retained in the JSON.
 
 External datasets stream in their original order, without saving full dataset
 copies. Hugging Face may store dataset metadata under `manifolds/data/`.
-Internet access is required for those four experiments. Raw activations are
+Internet access is required for those three experiments. Raw activations are
 not cached. The training split is only the source of inputs;
 there is no model training, probe fitting, or train/test experiment split.
 
 ## Plots and capture
 
 ```text
-manifolds/results/
+manifolds/results/huginn/
   all_days.png         # Every depth overlaid
   sep_days.png         # Every depth in its own panel
   depth_days.gif       # One depth per frame, advancing in capture order
@@ -107,16 +112,20 @@ The downloader saves checkpoints under `manifolds/models/`. Use `--model-dir`
 to reuse checkpoints elsewhere. Model inference uses local checkpoints;
 Ouro/Huginn load their custom model code.
 
-Results are flat PNG, GIF, and JSON files; no per-experiment subdirectories are
-created. Raw activations stay in CPU RAM and are released after each experiment
+Results are grouped by model (`results/ouro/`, `results/huginn/`, or
+`results/standard/`), with flat PNG, GIF, and JSON files inside each model folder.
+No per-experiment subdirectories are created. Raw activations stay in CPU RAM and are released after each experiment
 is saved. Memory scales with
 `depths × prompts × hidden size × 4` bytes, plus PCA working memory; the larger
 reference datasets can require several GB. Inference processes one prompt at
 a time without KV caching. Progress uses `tqdm.auto`.
 
 All output paths must stay within `manifolds/`. Existing results are protected;
-use a separate output directory for another model or repeated run:
+models use separate folders automatically. Use another output parent for a
+repeated run; the model subfolder is also added below that parent:
 
 ```bash
-python manifolds/manifold.py --model huginn --manifold days --output manifolds/results_huginn
+python manifolds/manifold.py --model huginn --manifold days --output manifolds/results_repeat
 ```
+
+This writes to `manifolds/results_repeat/huginn/`.

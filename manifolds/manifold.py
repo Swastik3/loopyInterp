@@ -68,6 +68,37 @@ def build_days():
     return prompts, labels
 
 
+def build_date():
+    """Every month/day in a non-leap year, in calendar order; no year in prompts."""
+    months = [
+        ("January", 31),
+        ("February", 28),
+        ("March", 31),
+        ("April", 30),
+        ("May", 31),
+        ("June", 30),
+        ("July", 31),
+        ("August", 31),
+        ("September", 30),
+        ("October", 31),
+        ("November", 30),
+        ("December", 31),
+    ]
+    prompts, labels = [], []
+    for month, (month_name, length) in enumerate(months, start=1):
+        for day in range(1, length + 1):
+            prompts.append(f"The date is {month_name} {day}")
+            labels.append(
+                {
+                    "day_of_year": len(prompts),
+                    "month": month,
+                    "month_name": month_name,
+                    "day": day,
+                }
+            )
+    return prompts, labels
+
+
 def build_age():
     return [f"They are {age} years old. " for age in range(1, 100)], [
         {"age": float(age)} for age in range(1, 100)
@@ -124,6 +155,7 @@ def build_formality():
             break
     return prompts, labels
 
+
 # Add a builder returning (prompts, label dictionaries), then register it here.
 EXPERIMENTS = {
     "colors": (build_colors, "hue"),
@@ -131,8 +163,9 @@ EXPERIMENTS = {
     "temperature": (build_temperature, "fahrenheit"),
     "geography": (build_geography, "continent"),
     "days": (build_days, "day_idx"),
+    "date": (build_date, "day_of_year"),
     "years": (build_years, "year"),
-    "formality": (build_formality, "formality")
+    "formality": (build_formality, "formality"),
 }
 
 
@@ -537,7 +570,9 @@ def main(argv=None):
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
-        "--output", type=Path, help="Output root; must be within manifolds/."
+        "--output",
+        type=Path,
+        help="Output parent within manifolds/; model subfolder added.",
     )
     args = parser.parse_args(argv)
     args.loops = (
@@ -556,7 +591,7 @@ def main(argv=None):
         parser.error(
             "Use positive loops/token limits; standard models require --loops 1."
         )
-    root = (args.output or HERE / "results").resolve()
+    root = ((args.output or HERE / "results") / args.model).resolve()
     if not root.is_relative_to(HERE):
         parser.error("All outputs must stay within the manifolds directory.")
     names = (
