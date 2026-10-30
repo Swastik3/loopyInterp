@@ -124,31 +124,6 @@ def build_formality():
             break
     return prompts, labels
 
-
-def build_sent_length():
-    """Preserve the reference's splitting, deduplication, order, and 5000-row cap."""
-    prompts, labels, seen = [], [], set()
-    for row in stream_dataset("wikitext", "wikitext-103-raw-v1"):
-        text = row["text"].strip()
-        if len(text) < 10 or text.startswith("="):
-            continue
-        for sentence in text.replace("? ", ".\n").replace("! ", ".\n").split(".\n"):
-            sentence = sentence.strip()
-            if len(sentence) < 10:
-                continue
-            if not sentence.endswith((".", "?", "!")):
-                sentence += "."
-            count = len(sentence.split())
-            if not 3 <= count <= 80 or sentence in seen:
-                continue
-            seen.add(sentence)
-            prompts.append(sentence)
-            labels.append({"n_tokens": float(count), "n_chars": float(len(sentence))})
-            if len(prompts) == 5000:
-                return prompts, labels
-    return prompts, labels
-
-
 # Add a builder returning (prompts, label dictionaries), then register it here.
 EXPERIMENTS = {
     "colors": (build_colors, "hue"),
@@ -157,15 +132,14 @@ EXPERIMENTS = {
     "geography": (build_geography, "continent"),
     "days": (build_days, "day_idx"),
     "years": (build_years, "year"),
-    "formality": (build_formality, "formality"),
-    "sent_length": (build_sent_length, "n_tokens"),
+    "formality": (build_formality, "formality")
 }
 
 
 def load_model(args):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    directory = args.model_dir or HERE / "models" / args.model
+    directory = args.model_dir or HERE.parent / "models" / args.model
     if not (directory / "config.json").is_file():
         raise FileNotFoundError(
             f"No checkpoint at {directory}. Run bash manifolds/download_models.sh first, or supply --model-dir."
