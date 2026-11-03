@@ -106,7 +106,61 @@ whether accuracy improves with more loops as hop count increases, using the
 same examples. Standard-transformer runs use `--model standard --model-dir ...`.
 Comparisons across pretrained models also reflect differences in size and
 training, not just recurrence. Accuracy is currently measured only at the
-final output of each run, not at every captured intermediate depth.
+final output of each run. Native per-loop probability diagnostics are described below.
+
+## Native loop readouts
+
+Ouro and Huginn runs now read out every completed loop by default:
+
+- **Ouro:** the final RMSNorm, then `lm_head`. The raw last-block activation
+  is not sent directly to unembedding.
+- **Huginn:** its own `predict_from_latents` method, which applies normalization,
+  the full attention-based coda, another normalization, and `lm_head`.
+
+See the upstream [Ouro implementation](https://huggingface.co/ByteDance/Ouro-1.4B/blob/main/modeling_ouro.py)
+and [Huginn implementation](https://huggingface.co/tomg-group-umd/huginn-0125/blob/main/raven_modeling_minimal.py).
+These use trained model components, with no fitted lens or probe.
+
+The coda receives the entire prompt sequence at that loop. Passing only the
+last token would omit its attention context. The vocabulary head is evaluated
+only at the last token to avoid materializing sequence-by-vocabulary logits
+for each diagnostic. Readouts do not update the recurrent trajectory or KV
+cache. Their random-number state is isolated from subsequent computation.
+The final loop reuses the actual final model output.
+
+`readout_<experiment>.png` contains curves across completed loops:
+
+1. **Correct target probability**, for reasoning tasks with known answers.
+2. **Final predicted token probability:** follow the same token at every loop,
+   chosen as that prompt's final-loop argmax. This token can be incorrect.
+3. **KL to final:** `D_KL(p_loop || p_final)`, in nats, over the full model
+   vocabulary. The final loop is zero by construction.
+
+Probabilities are unconditional full-vocabulary probabilities, not digit-only
+renormalizations. KL is calculated separately for each prompt before averaging;
+it is not the KL between averaged distributions. Curves are grouped by required
+hop count for reasoning tasks. Other tasks show one group and omit the target
+panel. All per-example arrays, top tokens, and plotted means are stored in the
+existing PCA JSON under `loop_readout`. Full logit distributions and sequence
+states are discarded after each prompt; they are never saved to disk.
+
+```bash
+python manifolds/manifold.py --model huginn --manifold pointer_chase --loops 8 --samples-per-hop 20
+# Optional: skip the extra coda/head work for a geometry-only run.
+python manifolds/manifold.py --model huginn --manifold date --no-loop-readout
+```
+
+With `--capture blocks`, the readout still occurs only after each complete
+loop, not after every internal block. Standard models keep final-answer scoring
+but do not receive these loop-specific diagnostics. Existing plots are protected;
+choose another `--output` when rerunning an experiment.
+
+This is a halt-and-read diagnostic: early-loop states are interpreted through
+the trained final readout path. Distribution changes need not improve accuracy,
+and unchanged argmax tokens can still have nonzero KL. Early-loop readouts are
+not a guarantee that these states are distributed like trained final states.
+Huginn incurs extra coda work for earlier loops. Temporary CPU memory includes
+one last-token log-probability vector per loop, used to compute full-vocabulary KL.
 
 Use `--label` to select another label:
 

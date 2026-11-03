@@ -377,10 +377,54 @@ def depth_layout(model, args):
     ]
 
 
+def native_loop_logits(model, name, residual):
+    """Halt after a complete loop and apply the architecture's trained readout."""
+    if name == "ouro":
+        # No attention follows the norm, so only the last token is needed.
+        return model.lm_head(model.model.norm(residual[:, -1:, :]))[0, -1].float()
+    if name != "huginn":
+        raise ValueError("Native loop readout is supported for Ouro and Huginn only.")
+
+    # Use Huginn's own normalize -> coda -> normalize -> head implementation.
+    # Coda attention needs the full sequence. Slice only when it reaches lm_head.
+    def last_token(module, inputs):
+        return (inputs[0][:, -1:, :], *inputs[1:])
+
+    handle = model.lm_head.register_forward_pre_hook(last_token)
+    try:
+        return model.predict_from_latents(residual).logits[0, -1].float()
+    finally:
+        handle.remove()
+
+
+def loop_distribution_summary(log_probs, answer_ids):
+    """Compare full-vocabulary distributions in RAM; return only small arrays."""
+    log_probs = torch.stack(log_probs)
+    final = log_probs[-1]
+    final_token = int(final.argmax().item())
+    probabilities = log_probs.exp()
+    kl = (
+        (probabilities * (log_probs - final))
+        .sum(dim=-1, dtype=torch.float64)
+        .clamp_min(0)
+    )
+    return {
+        "final_token_id": final_token,
+        "final_token_probability": probabilities[:, final_token].tolist(),
+        "kl_to_final": kl.tolist(),
+        "top_token_ids": log_probs.argmax(dim=-1).tolist(),
+        "answer_probabilities": probabilities[:, answer_ids].tolist()
+        if answer_ids is not None
+        else None,
+    }
+
+
 def capture_prompt(model, ids, args, blocks, depth_names, answer_ids=None):
     """Observe last-token residuals; always remove hooks, including on failure."""
     states, handles = [], []
     prediction = None
+    readout = getattr(args, "loop_readout", True) and args.model in {"ouro", "huginn"}
+    loop_log_probs = []
 
     def observe(module, inputs, output):
         if (
@@ -398,23 +442,45 @@ def capture_prompt(model, ids, args, blocks, depth_names, answer_ids=None):
         states.append(
             residual[0, -1].detach().to(device="cpu", dtype=torch.float32).clone()
         )
+        # With block capture enabled, read out only the last block of each loop.
+        # The last loop uses the actual final output below, avoiding a second coda.
+        if readout and module is blocks[-1] and len(loop_log_probs) < args.loops - 1:
+            device_ids = [residual.device.index] if residual.is_cuda else []
+            with torch.inference_mode(), torch.random.fork_rng(devices=device_ids):
+                logits = native_loop_logits(model, args.model, residual)
+                if not torch.isfinite(logits).all():
+                    raise ValueError("Non-finite loop-readout logits.")
+                loop_log_probs.append(logits.log_softmax(dim=-1).cpu())
 
     try:
         for block in blocks:
             handles.append(block.register_forward_hook(observe))
         with torch.inference_mode():
             output = forward(model, args.model, ids, args.loops)
-            if answer_ids is not None:
+            if answer_ids is not None or readout:
                 logits = output.logits[0, -1].float()
                 if not torch.isfinite(logits).all():
                     raise ValueError("Non-finite final-answer logits.")
-                prediction = {
-                    "token_id": int(logits.argmax().item()),
-                    "digit_choice": int(logits[answer_ids].argmax().item()),
-                    "digit_probabilities": logits.softmax(dim=-1)[answer_ids]
-                    .cpu()
-                    .tolist(),
-                }
+                prediction = {}
+                if answer_ids is not None:
+                    prediction.update(
+                        {
+                            "token_id": int(logits.argmax().item()),
+                            "digit_choice": int(logits[answer_ids].argmax().item()),
+                            "digit_probabilities": logits.softmax(dim=-1)[answer_ids]
+                            .cpu()
+                            .tolist(),
+                        }
+                    )
+                if readout:
+                    loop_log_probs.append(logits.log_softmax(dim=-1).cpu())
+                    if len(loop_log_probs) != args.loops:
+                        raise RuntimeError(
+                            "Expected one native readout per completed loop."
+                        )
+                    prediction["loop_readout"] = loop_distribution_summary(
+                        loop_log_probs, answer_ids
+                    )
             del output
     finally:
         for handle in handles:
@@ -520,6 +586,54 @@ def evaluate_answers(predictions, labels, answer_ids, tokenizer):
     }
 
 
+def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_name):
+    """Aggregate per-example readouts, grouping reasoning tasks by required hops."""
+    if not predictions or "loop_readout" not in predictions[0]:
+        return None
+    examples = []
+    for prediction, row in zip(predictions, labels):
+        readout = prediction["loop_readout"]
+        record = {
+            key: value
+            for key, value in readout.items()
+            if key != "answer_probabilities"
+        }
+        record["final_token_text"] = tokenizer.decode([record["final_token_id"]])
+        record["top_token_texts"] = [
+            tokenizer.decode([token]) for token in record["top_token_ids"]
+        ]
+        record["hops"] = row.get("hops")
+        if answer_ids is not None:
+            record["target_token_id"] = answer_ids[row["answer"]]
+            record["target_probability"] = [
+                values[row["answer"]] for values in readout["answer_probabilities"]
+            ]
+        examples.append(record)
+    groups = sorted({row["hops"] for row in examples})
+    summaries = []
+    for hops in groups:
+        group = [row for row in examples if row["hops"] == hops]
+        summary = {"hops": hops, "count": len(group)}
+        for field in ("final_token_probability", "kl_to_final", "target_probability"):
+            if field in group[0]:
+                summary[f"mean_{field}"] = np.mean(
+                    [row[field] for row in group], axis=0
+                ).tolist()
+        summaries.append(summary)
+    return {
+        "method": "RMSNorm then lm_head"
+        if model_name == "ouro"
+        else "predict_from_latents: norm, full-sequence coda, norm, lm_head",
+        "loops": list(range(1, len(examples[0]["kl_to_final"]) + 1)),
+        "probability_scope": "full vocabulary, not restricted to digits",
+        "kl_direction": "D_KL(p_loop || p_final)",
+        "kl_units": "nats",
+        "aggregation": "compute KL per prompt before averaging; final-token curves follow each prompt's final argmax token",
+        "by_hops": summaries,
+        "examples": examples,
+    }
+
+
 def plot(
     activations,
     prompts,
@@ -532,6 +646,7 @@ def plot(
     *,
     pca_basis="final",
     evaluation=None,
+    loop_readout=None,
 ):
     """Share one PCA basis, limits, and viewpoint across all saved views."""
     import matplotlib
@@ -747,6 +862,8 @@ def plot(
     }
     if evaluation is not None:
         payload["evaluation"] = evaluation
+    if loop_readout is not None:
+        payload["loop_readout"] = loop_readout
     with (output / f"pca_{name}.json").open("w", encoding="utf-8") as file:
         json.dump(
             payload, file, ensure_ascii=False, allow_nan=False, separators=(",", ":")
@@ -780,6 +897,35 @@ def plot(
         figure.tight_layout()
         figure.savefig(output / f"accuracy_{name}.png", dpi=160)
         plt.close(figure)
+    if loop_readout is not None:
+        panels = [
+            ("mean_final_token_probability", "P(final-loop predicted token)"),
+            ("mean_kl_to_final", "KL(loop || final), nats"),
+        ]
+        if "mean_target_probability" in loop_readout["by_hops"][0]:
+            panels.insert(0, ("mean_target_probability", "P(correct target token)"))
+        figure, axes = plt.subplots(
+            1, len(panels), figsize=(5 * len(panels), 4), squeeze=False
+        )
+        for axis, (field, title) in zip(axes[0], panels):
+            for group in loop_readout["by_hops"]:
+                label = (
+                    "All prompts" if group["hops"] is None else f"{group['hops']} hops"
+                )
+                axis.plot(loop_readout["loops"], group[field], ".-", label=label)
+            axis.set(xlabel="Completed loops", ylabel=title, title=title)
+            if "probability" in field:
+                maximum = max(max(group[field]) for group in loop_readout["by_hops"])
+                axis.set_ylim(0, min(1, max(maximum * 1.1, 1e-12)))
+                axis.ticklabel_format(axis="y", style="sci", scilimits=(-3, 3))
+            axis.xaxis.set_major_locator(
+                matplotlib.ticker.MaxNLocator(nbins=8, integer=True)
+            )
+            axis.legend(fontsize=8)
+        figure.suptitle(run_title + " | native readout", fontsize=11)
+        figure.tight_layout()
+        figure.savefig(output / f"readout_{name}.png", dpi=160)
+        plt.close(figure)
 
 
 def main(argv=None):
@@ -807,6 +953,12 @@ def main(argv=None):
         help="Reasoning examples per hop count; positive multiple of 20.",
     )
     parser.add_argument("--capture", choices=("loops", "blocks"), default="loops")
+    parser.add_argument(
+        "--loop-readout",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use each looped model's native final readout at every loop (default). Disable with --no-loop-readout.",
+    )
     parser.add_argument(
         "--pca-basis",
         choices=("pooled", "first", "final"),
@@ -870,6 +1022,8 @@ def main(argv=None):
         ]
         if name in REASONING_TASKS:
             paths.append(root / f"accuracy_{name}.png")
+        if args.loop_readout and args.model in {"ouro", "huginn"}:
+            paths.append(root / f"readout_{name}.png")
         if any(path.exists() for path in paths):
             parser.error(
                 f"Outputs for {name} already exist in {root}; choose a fresh --output under manifolds/."
@@ -900,6 +1054,7 @@ def main(argv=None):
         "loops": args.loops,
         "capture": args.capture,
         "pca_basis": args.pca_basis,
+        "loop_readout": args.loop_readout and args.model in {"ouro", "huginn"},
         "layers_path": args.layers_path,
         "device": args.device,
         "dtype": args.dtype,
@@ -939,6 +1094,9 @@ def main(argv=None):
             if answer_ids is not None
             else None
         )
+        readout = summarize_loop_readouts(
+            predictions, labels, answer_ids, tokenizer, args.model
+        )
         root.mkdir(parents=True, exist_ok=True)
         plot(
             activations,
@@ -951,6 +1109,7 @@ def main(argv=None):
             run,
             pca_basis=args.pca_basis,
             evaluation=evaluation,
+            loop_readout=readout,
         )
         del activations
         print(f"Saved plots, GIF, and PCA coordinates to {root}")
