@@ -2,7 +2,7 @@
 
 `manifold.py` contains dataset builders based on
 [Goodfire's data.py](https://github.com/goodfire-ai/sae-manifold/blob/main/data.py),
-plus a calendar-date experiment, model loading, recurrent hooks, and PCA
+plus calendar-date and multi-hop reasoning experiments, model loading, recurrent hooks, and PCA
 plotting. The reference-derived builders preserve its prompts, labels,
 filtering, and sampling rules.
 
@@ -39,8 +39,74 @@ python manifolds/manifold.py --model huginn --manifold days age temperature
 | `formality` | `osyvokon/pavlick-formality-scores`, training split; first 1000 valid sentences | `formality` |
 
 Geography prompts contain coordinates and end with “are in the country of”,
-exactly as in the reference. Labels describe the input examples; the script
-does not evaluate answer accuracy or assume that a manifold exists.
+exactly as in the reference. The descriptive tasks measure geometry. The
+reasoning tasks below also measure final-answer accuracy. Neither assumes
+that a manifold exists.
+
+## Multi-hop reasoning
+
+Two tasks require a single digit as the target next token:
+
+- `pointer_chase`: a shuffled table defines `next(0)` through `next(19)`.
+  Starting from a state, follow `next` the requested number of times.
+- `relation_chain`: shuffled tables define `red` and `blue`. Starting from a
+  state, apply the requested prefix of a displayed operation sequence.
+
+For example, if `next(2) = 5` and `next(5) = 8`, starting at 2 and taking two
+hops gives target `8`. A final state of 18 also gives target `8`: the response
+is always the last digit of the final state. The prompt includes the entire lookup table,
+ends in `Answer:`, and does not append a solved answer or worked-out path.
+The completion is the digit directly after the colon, with no leading space.
+
+```bash
+# Quick pilot: 20 examples per hop count, 80 examples per task.
+python manifolds/manifold.py --model huginn --manifold pointer_chase relation_chain --hops 1 2 4 8 --samples-per-hop 20
+
+# Compare loop budgets on identical generated examples.
+python manifolds/manifold.py --model huginn --manifold pointer_chase --hops 0 1 2 4 8 --loops 8 --output manifolds/results_r8
+python manifolds/manifold.py --model huginn --manifold pointer_chase --hops 0 1 2 4 8 --loops 32 --output manifolds/results_r32
+```
+
+Defaults are hops `1 2 4 8`, 100 examples per hop, and seed 42. Hop counts may
+range from 0 through 9; zero is a direct-answer control. `--samples-per-hop`
+must be a positive multiple of 20. Every graph uses all 20 starting states,
+so each hop condition has exactly balanced target digits. Each relation is a
+random 20-cycle, avoiding the short wrap-around of a ten-state cycle at eight hops.
+Random permutation tables prevent answer-frequency shortcuts; their rows are shuffled. Graphs,
+starting digits, fact order, and the full operation list are shared across hop
+conditions within a run. For a fixed task, the prompt text differs across hop
+conditions only in the requested count. Keep the hop list, sample count, and
+seed identical when comparing models or loop budgets. Increasing the sample
+count adds new graphs, rather than repeatedly sampling the same 20 questions.
+The model random seed is `seed + instance` for these tasks, pairing Huginn's
+random initial state across hop conditions for the same graph and starting digit.
+
+Before inference, the tokenizer must encode each target as exactly one added
+token at its actual prompt boundary. Inference uses one forward pass per
+example, without generated chain-of-thought, answer tokens in the input, or
+teacher forcing. Evaluation reads the model's actual final output logits;
+captured recurrent states are not treated as output logits or decoded by probes.
+
+Each reasoning task also saves `accuracy_<task>.png`. It distinguishes strict
+**unrestricted next-token accuracy** from **digit-only choice accuracy**, which
+selects the highest-logit token among 0–9. The latter isolates reasoning from
+answer-format mistakes; it is not unrestricted generation accuracy. Uniform
+random digit choice scores 10%. Scores, probabilities, answer-token IDs, and
+per-example predictions are saved in the existing PCA JSON under `evaluation`.
+They align with the prompt order. No additional activation files are written.
+
+Default coloring is `answer`. Other scalar labels include `final_state`, `start`, `hops`,
+`graph_id`, and `instance`. Each JSON label dictionary also retains the true
+intermediate `path` and applied `operations` for future analysis; these labels
+never go into the prompt as solutions. The tasks have ten discrete answer
+states; connecting digit means in a plot does not establish a continuous manifold.
+
+An advantage for Ouro or Huginn must be measured, not assumed. First check
+whether accuracy improves with more loops as hop count increases, using the
+same examples. Standard-transformer runs use `--model standard --model-dir ...`.
+Comparisons across pretrained models also reflect differences in size and
+training, not just recurrence. Accuracy is currently measured only at the
+final output of each run, not at every captured intermediate depth.
 
 Use `--label` to select another label:
 

@@ -156,6 +156,79 @@ def build_formality():
     return prompts, labels
 
 
+def build_hop_task(task, hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
+    """Matched random lookup problems with exactly balanced single-digit answers."""
+    hops = sorted(set(hops))
+    if not hops or min(hops) < 0 or max(hops) > 9:
+        raise ValueError("Hop counts must be between 0 and 9.")
+    if samples_per_hop < 20 or samples_per_hop % 20:
+        raise ValueError("Samples per hop must be a positive multiple of 20.")
+    rng = np.random.default_rng(seed)
+    prompts, labels = [], []
+    relations = ["next"] if task == "pointer_chase" else ["red", "blue"]
+    for graph_id in range(samples_per_hop // 20):
+        tables = {}
+        facts = []
+        for relation in relations:
+            # A 20-cycle avoids a shorter backward route for up to 9 repeats.
+            cycle = rng.permutation(20).tolist()
+            tables[relation] = {
+                node: cycle[(index + 1) % 20] for index, node in enumerate(cycle)
+            }
+            facts.extend(
+                f"{relation}({node}) = {tables[relation][node]}" for node in range(20)
+            )
+        rng.shuffle(facts)
+        operations = rng.choice(relations, size=max(hops)).tolist()
+        context = "\n".join(facts)
+        if task == "relation_chain":
+            context += "\nOperations, left to right: " + (
+                ", ".join(operations) or "none"
+            )
+        for start in range(20):
+            full_path = [start]
+            for operation in operations:
+                full_path.append(tables[operation][full_path[-1]])
+            for count in hops:
+                question = (
+                    f"Start at {start}. Follow next exactly {count} times."
+                    if task == "pointer_chase"
+                    else f"Start at {start}. Apply only the first {count} operations, left to right."
+                )
+                prompts.append(
+                    "Use the lookup rules below on states 0-19. Return only the last "
+                    "digit of the final state (0-9), with no spaces or explanation.\n"
+                    + context
+                    + "\n"
+                    + question
+                    + "\nAnswer:"
+                )
+                labels.append(
+                    {
+                        "answer": full_path[count] % 10,
+                        "final_state": full_path[count],
+                        "start": start,
+                        "hops": count,
+                        "graph_id": graph_id,
+                        "instance": graph_id * 20 + start,
+                        "path": full_path[: count + 1],
+                        "operations": operations[:count],
+                    }
+                )
+    return prompts, labels
+
+
+def build_pointer_chase(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
+    return build_hop_task("pointer_chase", hops, samples_per_hop, seed)
+
+
+def build_relation_chain(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
+    return build_hop_task("relation_chain", hops, samples_per_hop, seed)
+
+
+REASONING_TASKS = {"pointer_chase", "relation_chain"}
+
+
 # Add a builder returning (prompts, label dictionaries), then register it here.
 EXPERIMENTS = {
     "colors": (build_colors, "hue"),
@@ -166,7 +239,33 @@ EXPERIMENTS = {
     "date": (build_date, "day_of_year"),
     "years": (build_years, "year"),
     "formality": (build_formality, "formality"),
+    "pointer_chase": (build_pointer_chase, "answer"),
+    "relation_chain": (build_relation_chain, "answer"),
 }
+
+
+def single_token_answers(tokenizer, prompts, labels):
+    """Check actual prompt boundaries, not just standalone digit tokenization."""
+    encoded = [
+        tokenizer.encode(str(digit), add_special_tokens=False) for digit in range(10)
+    ]
+    if any(len(tokens) != 1 for tokens in encoded):
+        raise ValueError(
+            "This tokenizer does not encode each answer digit as one token."
+        )
+    answer_ids = [tokens[0] for tokens in encoded]
+    if len(set(answer_ids)) != 10:
+        raise ValueError("Answer digits must have distinct token IDs.")
+    for index, (prompt, row) in enumerate(zip(prompts, labels)):
+        prefix = tokenizer.encode(prompt, add_special_tokens=False)
+        completion = tokenizer.encode(
+            prompt + str(row["answer"]), add_special_tokens=False
+        )
+        if completion != prefix + [answer_ids[row["answer"]]]:
+            raise ValueError(
+                f"Example {index} does not have a one-token answer at its prompt boundary."
+            )
+    return answer_ids
 
 
 def load_model(args):
@@ -278,9 +377,10 @@ def depth_layout(model, args):
     ]
 
 
-def capture_prompt(model, ids, args, blocks, depth_names):
+def capture_prompt(model, ids, args, blocks, depth_names, answer_ids=None):
     """Observe last-token residuals; always remove hooks, including on failure."""
     states, handles = [], []
+    prediction = None
 
     def observe(module, inputs, output):
         if (
@@ -304,6 +404,17 @@ def capture_prompt(model, ids, args, blocks, depth_names):
             handles.append(block.register_forward_hook(observe))
         with torch.inference_mode():
             output = forward(model, args.model, ids, args.loops)
+            if answer_ids is not None:
+                logits = output.logits[0, -1].float()
+                if not torch.isfinite(logits).all():
+                    raise ValueError("Non-finite final-answer logits.")
+                prediction = {
+                    "token_id": int(logits.argmax().item()),
+                    "digit_choice": int(logits[answer_ids].argmax().item()),
+                    "digit_probabilities": logits.softmax(dim=-1)[answer_ids]
+                    .cpu()
+                    .tolist(),
+                }
             del output
     finally:
         for handle in handles:
@@ -312,14 +423,24 @@ def capture_prompt(model, ids, args, blocks, depth_names):
         raise RuntimeError(
             f"Expected {len(depth_names)} captured depths, got {len(states)}."
         )
-    return torch.stack(states).numpy()
+    return torch.stack(states).numpy(), prediction
 
 
-def extract(model, tokenizer, prompts, args, blocks, depth_names):
+def extract(
+    model,
+    tokenizer,
+    prompts,
+    args,
+    blocks,
+    depth_names,
+    answer_ids=None,
+    instance_ids=None,
+):
     context = getattr(model.config, "block_size", None) or getattr(
         model.config, "max_position_embeddings", args.max_tokens
     )
     activations = None
+    predictions = []
     device = next(model.parameters()).device
     for index, prompt in enumerate(
         tqdm(prompts, desc="Capturing", unit="prompt", dynamic_ncols=True)
@@ -331,8 +452,15 @@ def extract(model, tokenizer, prompts, args, blocks, depth_names):
             raise ValueError(
                 f"Prompt {index} has {ids.shape[1]} tokens; shorten it or raise --max-tokens."
             )
-        torch.manual_seed(args.seed + index)
-        states = capture_prompt(model, ids, args, blocks, depth_names)
+        # Pair Huginn's random initialization across hop conditions of one instance.
+        torch.manual_seed(
+            args.seed + (instance_ids[index] if instance_ids is not None else index)
+        )
+        states, prediction = capture_prompt(
+            model, ids, args, blocks, depth_names, answer_ids
+        )
+        if prediction is not None:
+            predictions.append(prediction)
         if not np.isfinite(states).all():
             raise ValueError(f"Non-finite activation at prompt {index}.")
         if activations is None:
@@ -340,7 +468,56 @@ def extract(model, tokenizer, prompts, args, blocks, depth_names):
                 (len(depth_names), len(prompts), states.shape[-1]), dtype=np.float32
             )
         activations[:, index] = states
-    return activations
+    return activations, predictions
+
+
+def evaluate_answers(predictions, labels, answer_ids, tokenizer):
+    """Score the actual next token and, separately, the best digit-only choice."""
+    if len(predictions) != len(labels):
+        raise ValueError("Predictions must align with every labeled prompt.")
+    records = []
+    for prediction, row in zip(predictions, labels):
+        target = row["answer"]
+        records.append(
+            {
+                "hops": row["hops"],
+                "target": target,
+                "target_token_id": answer_ids[target],
+                "predicted_token_id": prediction["token_id"],
+                "predicted_text": tokenizer.decode([prediction["token_id"]]),
+                "digit_choice": prediction["digit_choice"],
+                "correct": prediction["token_id"] == answer_ids[target],
+                "digit_choice_correct": prediction["digit_choice"] == target,
+                "target_probability": prediction["digit_probabilities"][target],
+            }
+        )
+    by_hops = []
+    for hops in sorted({row["hops"] for row in records}):
+        group = [row for row in records if row["hops"] == hops]
+        summary = {
+            "hops": hops,
+            "count": len(group),
+            "accuracy": float(np.mean([row["correct"] for row in group])),
+            "digit_choice_accuracy": float(
+                np.mean([row["digit_choice_correct"] for row in group])
+            ),
+            "mean_target_probability": float(
+                np.mean([row["target_probability"] for row in group])
+            ),
+        }
+        by_hops.append(summary)
+        print(
+            f"{hops} hops: next-token accuracy {summary['accuracy']:.1%}; digit-only {summary['digit_choice_accuracy']:.1%}"
+        )
+    return {
+        "answer_tokens": {
+            str(digit): token_id for digit, token_id in enumerate(answer_ids)
+        },
+        "scoring": "Final output logits from the same forward pass; no generated reasoning tokens. Digit-only accuracy restricts the choice to 0-9.",
+        "digit_choice_chance": 0.1,
+        "by_hops": by_hops,
+        "predictions": records,
+    }
 
 
 def plot(
@@ -354,6 +531,7 @@ def plot(
     run,
     *,
     pca_basis="final",
+    evaluation=None,
 ):
     """Share one PCA basis, limits, and viewpoint across all saved views."""
     import matplotlib
@@ -567,11 +745,41 @@ def plot(
         "points_order": ["depth", "prompt", "principal_component"],
         "points": coordinates.tolist(),
     }
+    if evaluation is not None:
+        payload["evaluation"] = evaluation
     with (output / f"pca_{name}.json").open("w", encoding="utf-8") as file:
         json.dump(
             payload, file, ensure_ascii=False, allow_nan=False, separators=(",", ":")
         )
         file.write("\n")
+    if evaluation is not None:
+        summaries = evaluation["by_hops"]
+        hops = [row["hops"] for row in summaries]
+        figure, axis = plt.subplots(figsize=(7, 4))
+        axis.plot(
+            hops,
+            [row["accuracy"] for row in summaries],
+            "o-",
+            label="Unrestricted next token",
+        )
+        axis.plot(
+            hops,
+            [row["digit_choice_accuracy"] for row in summaries],
+            "o--",
+            label="Digit-only choice",
+        )
+        axis.axhline(0.1, color="0.5", linestyle=":", label="Uniform random digit")
+        axis.set(
+            xlabel="Required hops",
+            ylabel="Accuracy",
+            ylim=(0, 1.05),
+            xticks=hops,
+            title=run_title,
+        )
+        axis.legend(fontsize=8)
+        figure.tight_layout()
+        figure.savefig(output / f"accuracy_{name}.png", dpi=160)
+        plt.close(figure)
 
 
 def main(argv=None):
@@ -585,6 +793,19 @@ def main(argv=None):
     )
     parser.add_argument("--label", help="Override the builder's default label.")
     parser.add_argument("--loops", type=int)
+    parser.add_argument(
+        "--hops",
+        nargs="+",
+        type=int,
+        default=[1, 2, 4, 8],
+        help="Required hops for reasoning tasks; 0-9. Zero is a direct-answer control.",
+    )
+    parser.add_argument(
+        "--samples-per-hop",
+        type=int,
+        default=100,
+        help="Reasoning examples per hop count; positive multiple of 20.",
+    )
     parser.add_argument("--capture", choices=("loops", "blocks"), default="loops")
     parser.add_argument(
         "--pca-basis",
@@ -624,6 +845,10 @@ def main(argv=None):
         parser.error(
             "Use positive loops/token limits; standard models require --loops 1."
         )
+    if not args.hops or min(args.hops) < 0 or max(args.hops) > 9:
+        parser.error("Hop counts must be between 0 and 9.")
+    if args.samples_per_hop < 20 or args.samples_per_hop % 20:
+        parser.error("--samples-per-hop must be a positive multiple of 20.")
     root = ((args.output or HERE / "results") / args.model).resolve()
     if not root.is_relative_to(HERE):
         parser.error("All outputs must stay within the manifolds directory.")
@@ -643,12 +868,19 @@ def main(argv=None):
                 ("pca", "json"),
             )
         ]
+        if name in REASONING_TASKS:
+            paths.append(root / f"accuracy_{name}.png")
         if any(path.exists() for path in paths):
             parser.error(
                 f"Outputs for {name} already exist in {root}; choose a fresh --output under manifolds/."
             )
         print(f"Preparing {name} prompts...", flush=True)
-        prompts, labels = EXPERIMENTS[name][0]()
+        builder = EXPERIMENTS[name][0]
+        prompts, labels = (
+            builder(args.hops, args.samples_per_hop, args.seed)
+            if name in REASONING_TASKS
+            else builder()
+        )
         label = args.label or EXPERIMENTS[name][1]
         if (
             not prompts
@@ -674,9 +906,39 @@ def main(argv=None):
         "seed": args.seed,
         "max_tokens": args.max_tokens,
     }
+    if any(name in REASONING_TASKS for name in names):
+        run["reasoning"] = {
+            "hops": sorted(set(args.hops)),
+            "samples_per_hop": args.samples_per_hop,
+            "seed": args.seed,
+            "state_count": 20,
+            "answer_rule": "final_state % 10",
+            "model_seed_rule": "seed + instance",
+        }
     for name, prompts, labels, label in jobs:
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
-        activations = extract(model, tokenizer, prompts, args, blocks, depth_names)
+        answer_ids = (
+            single_token_answers(tokenizer, prompts, labels)
+            if name in REASONING_TASKS
+            else None
+        )
+        activations, predictions = extract(
+            model,
+            tokenizer,
+            prompts,
+            args,
+            blocks,
+            depth_names,
+            answer_ids,
+            instance_ids=[row["instance"] for row in labels]
+            if answer_ids is not None
+            else None,
+        )
+        evaluation = (
+            evaluate_answers(predictions, labels, answer_ids, tokenizer)
+            if answer_ids is not None
+            else None
+        )
         root.mkdir(parents=True, exist_ok=True)
         plot(
             activations,
@@ -688,6 +950,7 @@ def main(argv=None):
             name,
             run,
             pca_basis=args.pca_basis,
+            evaluation=evaluation,
         )
         del activations
         print(f"Saved plots, GIF, and PCA coordinates to {root}")
