@@ -343,7 +343,18 @@ def extract(model, tokenizer, prompts, args, blocks, depth_names):
     return activations
 
 
-def plot(activations, prompts, sample_labels, label, depth_names, output, name, run):
+def plot(
+    activations,
+    prompts,
+    sample_labels,
+    label,
+    depth_names,
+    output,
+    name,
+    run,
+    *,
+    pca_basis="final",
+):
     """Share one PCA basis, limits, and viewpoint across all saved views."""
     import matplotlib
 
@@ -354,15 +365,24 @@ def plot(activations, prompts, sample_labels, label, depth_names, output, name, 
     from sklearn.decomposition import PCA
 
     pooled = activations.reshape(-1, activations.shape[-1])
-    if not np.any(pooled != pooled[0]):
-        raise ValueError("Identical activations have no PCA structure to plot.")
+    fit_points = {
+        "pooled": pooled,
+        "first": activations[0],
+        "final": activations[-1],
+    }[pca_basis]
+    if not np.any(fit_points != fit_points[0]):
+        raise ValueError(
+            f"Identical {pca_basis} fitting activations have no PCA structure to plot."
+        )
     pca = PCA(
-        n_components=min(3, *pooled.shape), svd_solver="randomized", random_state=42
+        n_components=min(3, *fit_points.shape), svd_solver="randomized", random_state=42
     )
-    coordinates = pca.fit_transform(pooled).reshape(*activations.shape[:2], -1)
+    pca.fit(fit_points)
+    # transform uses the same fitted mean and components at every depth.
+    coordinates = pca.transform(pooled).reshape(*activations.shape[:2], -1)
     coordinates = np.pad(coordinates, ((0, 0), (0, 0), (0, 3 - coordinates.shape[-1])))
     variance = np.pad(pca.explained_variance_ratio_, (0, 3 - pca.n_components_))
-    variance_text = "PCA explained variance: " + " | ".join(
+    variance_text = f"PCA explained variance ({pca_basis} fit): " + " | ".join(
         f"PC {index + 1}: {value:.1%}" for index, value in enumerate(variance)
     )
     print(variance_text)
@@ -530,7 +550,14 @@ def plot(activations, prompts, sample_labels, label, depth_names, output, name, 
         "prompts": prompts,
         "labels": sample_labels,
         "pca": {
-            "basis": "shared across all depths and prompts; raw activations, centered",
+            "basis": "shared across depths; all points centered with the fitting mean",
+            "fit_mode": pca_basis,
+            "fit_depth": None
+            if pca_basis == "pooled"
+            else depth_names[0 if pca_basis == "first" else -1],
+            "fit_sample_count": len(fit_points),
+            "fit_population": "individual prompt activations",
+            "explained_variance_scope": "fitting population",
             "solver": "randomized",
             "random_state": 42,
             "explained_variance_ratio": variance.tolist(),
@@ -559,6 +586,12 @@ def main(argv=None):
     parser.add_argument("--label", help="Override the builder's default label.")
     parser.add_argument("--loops", type=int)
     parser.add_argument("--capture", choices=("loops", "blocks"), default="loops")
+    parser.add_argument(
+        "--pca-basis",
+        choices=("pooled", "first", "final"),
+        default="final",
+        help="Fit PCA on all captured depths, the first, or the final (default); project every depth with that basis.",
+    )
     parser.add_argument(
         "--layers-path",
         help="Standard model's block container, if auto-detection fails.",
@@ -634,6 +667,7 @@ def main(argv=None):
         "model_dir": str((args.model_dir or HERE / "models" / args.model).resolve()),
         "loops": args.loops,
         "capture": args.capture,
+        "pca_basis": args.pca_basis,
         "layers_path": args.layers_path,
         "device": args.device,
         "dtype": args.dtype,
@@ -644,7 +678,17 @@ def main(argv=None):
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
         activations = extract(model, tokenizer, prompts, args, blocks, depth_names)
         root.mkdir(parents=True, exist_ok=True)
-        plot(activations, prompts, labels, label, depth_names, root, name, run)
+        plot(
+            activations,
+            prompts,
+            labels,
+            label,
+            depth_names,
+            root,
+            name,
+            run,
+            pca_basis=args.pca_basis,
+        )
         del activations
         print(f"Saved plots, GIF, and PCA coordinates to {root}")
 

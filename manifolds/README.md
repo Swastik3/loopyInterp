@@ -76,7 +76,7 @@ manifolds/results/huginn/
 ```
 
 Each point is one prompt's last-token activation in a shared three-dimensional
-PCA basis fitted across all captured depths. The PNGs and GIF use identical axes,
+PCA basis fitted on the final captured depth by default. The PNGs and GIF use identical axes,
 limits, and viewpoints, so the animation does not refit PCA between frames.
 The top three explained-variance percentages appear on every figure, rounded
 to one decimal place. The GIF advances one depth every half second and repeats.
@@ -87,14 +87,34 @@ categorical labels, the overlay shows depth-colored crosses at category means
 and does not connect categories in an arbitrary order. The legend samples at
 most seven label values.
 
-PCA explained variance is also printed in the terminal. Between-loop shifts can
-dominate the projection. Coordinates from separate model runs are not aligned.
+Choose the fitting population with `--pca-basis final|first|pooled`:
+
+- `final` (default): fit on individual activations at the final captured depth.
+- `first`: fit on individual activations at the first captured depth.
+- `pooled`: fit on individual activations pooled across all captured depths.
+
+Every depth is projected with the selected fitting population's PCA components
+and mean; depths are not independently recentered. Label means are still
+computed after projection. This option changes the fitting depth, not whether
+activations are averaged before fitting. With loop capture, first/final refer
+to the first/last recurrent-core captures, not the model's input/output layers.
+
+```bash
+python manifolds/manifold.py --model huginn --manifold date --pca-basis final
+python manifolds/manifold.py --model huginn --manifold date --pca-basis first --output manifolds/results_first
+python manifolds/manifold.py --model huginn --manifold date --pca-basis pooled --output manifolds/results_pooled
+```
+
+The variance percentages describe the **fitting population**, not each projected
+depth. They appear on plots and in the terminal. Between-depth shifts can
+dominate pooled PCA. Coordinates from separate model runs are not aligned.
 
 `pca_<name>.json` stores `points[depth][prompt][component]` in the same shared
 PCA coordinates as the figures. `depth_names` gives the capture order; `prompts`
 and `labels` align with the prompt index at every depth. All reference labels
 are retained, including those not used for coloring. `color_label` identifies
-the plotted label. `pca.explained_variance_ratio` retains unrounded fractions;
+the plotted label. `pca.fit_mode`, `fit_depth`, and `fit_sample_count` record
+the fitting population. `pca.explained_variance_ratio` retains its unrounded fractions;
 `run` records the checkpoint path, loop count, capture mode, dtype, device,
 token limit, and seed. No full-dimensional hidden states are included.
 

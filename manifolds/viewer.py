@@ -106,10 +106,11 @@ def write_interactive(payload, path):
     variance_text = " | ".join(
         f"PC {index + 1}: {value:.1%}" for index, value in enumerate(variance)
     )
+    fit_mode = escape(payload["pca"].get("fit_mode", "pooled"))
     run = payload["run"]
     figure.update_layout(
         title={
-            "text": f"{escape(payload['manifold'])} | {escape(run['model'])}<br><sup>{variance_text}</sup>",
+            "text": f"{escape(payload['manifold'])} | {escape(run['model'])}<br><sup>PCA fit: {fit_mode} | {variance_text}</sup>",
             "x": 0.5,
         },
         scene={
