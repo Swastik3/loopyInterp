@@ -410,6 +410,36 @@ the fitting population. `pca.explained_variance_ratio` retains its unrounded fra
 `run` records the checkpoint path, loop count, capture mode, dtype, device,
 token limit, and seed. No full-dimensional hidden states are included.
 
+### MDS views
+
+Every task also saves `all_mds_<task>.png` and `sep_mds_<task>.png`, plus the
+usual feature-color variants. These use one three-dimensional metric MDS
+(SMACOF) fit jointly across the selected depths, using Euclidean distances in
+raw activation space. MDS does not use the PCA projection or `--pca-basis`.
+Axes and camera are shared across its depth panels; orientations are arbitrary
+and are not aligned to PCA axes or to other runs.
+
+To bound MDS's quadratic cost, it uses at most 512 points: at most 64 evenly
+spaced depths, with the same subset of at most 32 prompts at every selected
+depth. Prompts are chosen deterministically, evenly spaced in primary-label-
+sorted order. All depths are retained when there are at most 64. The plot
+subtitle reports retained prompt/depth counts and normalized distance stress
+(lower is better). This is a sampled view, not a projection of all prompts.
+The complete PCA plots and PCA depth GIF remain unchanged.
+
+The fit uses one initialization, seed 42, and at most 200 iterations. A single
+global distance scale improves conditioning and is restored in saved coordinates;
+there is no per-depth normalization or alignment. The additional `mds` section
+inside `pca_<task>.json` saves points, source prompt/depth indices, sampled depth
+names, stress, iteration count, and fit settings. Raw activations are not saved.
+The manual viewer continues to display the full PCA coordinates.
+
+Weekday diagnostic plots aggregate all 210 prompts: each probability/KL panel
+has one curve, accuracy is shown as two aggregate bars, and reciprocal rank
+retains its two overall token curves. No weekday graph splits curves by day
+offset. Per-offset numeric details remain available in JSON. Actual multihop
+tasks retain their existing per-hop accuracy/readout displays.
+
 ## Interactive browser view
 
 `manifold.py` saves PNG, GIF, and JSON only. Run `viewer.py` manually to create

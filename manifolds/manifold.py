@@ -876,7 +876,7 @@ def extract(
     return activations, predictions
 
 
-def evaluate_answers(predictions, labels, answer_ids, tokenizer):
+def evaluate_answers(predictions, labels, answer_ids, tokenizer, *, group_by_hops=True):
     """Score the actual next token and, separately, the best valid-answer choice."""
     if len(predictions) != len(labels):
         raise ValueError("Predictions must align with every labeled prompt.")
@@ -897,6 +897,11 @@ def evaluate_answers(predictions, labels, answer_ids, tokenizer):
                 "target_probability": prediction["answer_probabilities"][target],
             }
         )
+    overall = {
+        "count": len(records),
+        "accuracy": float(np.mean([row["correct"] for row in records])),
+        "choice_accuracy": float(np.mean([row["choice_correct"] for row in records])),
+    }
     by_hops = []
     for hops in sorted({row["hops"] for row in records}):
         group = [row for row in records if row["hops"] == hops]
@@ -910,8 +915,13 @@ def evaluate_answers(predictions, labels, answer_ids, tokenizer):
             ),
         }
         by_hops.append(summary)
+        if group_by_hops:
+            print(
+                f"{hops} hops: next-token accuracy {summary['accuracy']:.1%}; valid-answer {summary['choice_accuracy']:.1%}"
+            )
+    if not group_by_hops:
         print(
-            f"{hops} hops: next-token accuracy {summary['accuracy']:.1%}; valid-answer {summary['choice_accuracy']:.1%}"
+            f"All prompts: next-token accuracy {overall['accuracy']:.1%}; valid-answer {overall['choice_accuracy']:.1%}"
         )
     return {
         "answer_tokens": {
@@ -919,6 +929,7 @@ def evaluate_answers(predictions, labels, answer_ids, tokenizer):
         },
         "scoring": "Final output logits from the same forward pass; no generated reasoning tokens. Valid-answer accuracy restricts the choice to the task's valid answer texts.",
         "choice_chance": 1 / len(answer_ids),
+        "overall": overall,
         "by_hops": by_hops,
         "predictions": records,
     }
@@ -1005,6 +1016,7 @@ def render_projection(
     mean_label,
     draw_means=True,
     animate_depth=True,
+    axis_prefix="Shared PC",
 ):
     """Recolor fixed coordinates; guide lines always use the primary feature."""
     import matplotlib
@@ -1061,9 +1073,9 @@ def render_projection(
 
     def setup(axis):
         axis.set(
-            xlabel="Shared PC 1",
-            ylabel="Shared PC 2",
-            zlabel="Shared PC 3",
+            xlabel=f"{axis_prefix} 1",
+            ylabel=f"{axis_prefix} 2",
+            zlabel=f"{axis_prefix} 3",
             xlim=bounds[0],
             ylim=bounds[1],
             zlim=bounds[2],
@@ -1176,6 +1188,72 @@ def render_projection(
     plt.close(figure)
 
 
+def fit_mds(activations, sample_labels, label):
+    """Fit one metric MDS layout with at most 512 points across sampled depths."""
+    from sklearn.manifold import MDS
+    from sklearn.metrics.pairwise import euclidean_distances
+    from threadpoolctl import threadpool_limits
+
+    # Keep the same prompts at each depth; bound the quadratic distance matrix.
+    depth_count, prompt_count = activations.shape[:2]
+    depth_indices = np.linspace(0, depth_count - 1, min(depth_count, 64), dtype=int)
+    count = min(prompt_count, 32, 512 // len(depth_indices))
+    order = np.argsort([row[label] for row in sample_labels], kind="stable")
+    prompt_indices = np.sort(order[np.linspace(0, prompt_count - 1, count, dtype=int)])
+    selected = activations[depth_indices[:, None], prompt_indices[None, :]]
+    distances = euclidean_distances(
+        selected.reshape(-1, selected.shape[-1]).astype(np.float64)
+    )
+    # One global scale improves numerical conditioning without per-depth centering.
+    scale = float(np.sqrt(np.mean(distances**2)))
+    if scale == 0:
+        coordinates = np.zeros((len(distances), 3))
+        stress, iterations = 0.0, 0
+    else:
+        distances /= scale
+        estimator = MDS(
+            n_components=3,
+            metric=True,
+            dissimilarity="precomputed",
+            random_state=42,
+            n_init=1,
+            max_iter=200,
+            eps=1e-6,
+            normalized_stress=False,
+            n_jobs=1,
+        )
+        print(f"Fitting shared MDS: {len(distances)} points", flush=True)
+        with threadpool_limits(limits=1, user_api="blas"):
+            coordinates = estimator.fit_transform(distances)
+        denominator = np.sum(distances**2)
+        stress = float(
+            np.sqrt(
+                np.sum((distances - euclidean_distances(coordinates)) ** 2)
+                / denominator
+            )
+        )
+        coordinates *= scale
+        iterations = int(estimator.n_iter_)
+    coordinates = coordinates.reshape(len(depth_indices), len(prompt_indices), 3)
+    return coordinates, {
+        "method": "joint metric MDS (SMACOF)",
+        "distance": "Euclidean in raw activation space",
+        "dimensions": 3,
+        "random_state": 42,
+        "n_init": 1,
+        "max_iter": 200,
+        "iterations": iterations,
+        "stress_1": stress,
+        "distance_scale": scale,
+        "point_budget": 512,
+        "sampling": "at most 64 evenly spaced depths and 32 prompts per depth; same prompts at every depth, evenly spaced in primary-label-sorted order",
+        "depth_indices": depth_indices.tolist(),
+        "prompt_indices": prompt_indices.tolist(),
+        "points_shape": list(coordinates.shape),
+        "points": coordinates.tolist(),
+    }
+
+
 def plot(
     activations,
     prompts,
@@ -1191,7 +1269,7 @@ def plot(
     evaluation=None,
     loop_readout=None,
 ):
-    """Share one PCA basis, limits, and viewpoint across all saved views."""
+    """Save shared PCA and bounded joint MDS views plus optional diagnostics."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -1241,6 +1319,31 @@ def plot(
             animate_depth=feature == label,
         )
 
+    mds_points, mds_metadata = fit_mds(activations, sample_labels, label)
+    mds_labels = [sample_labels[index] for index in mds_metadata["prompt_indices"]]
+    mds_depths = [depth_names[index] for index in mds_metadata["depth_indices"]]
+    mds_metadata["depth_names"] = mds_depths
+    mds_text = (
+        f"Joint metric MDS | stress-1: {mds_metadata['stress_1']:.3f} | "
+        f"{len(mds_labels)}/{len(prompts)} prompts | {len(mds_depths)}/{len(depth_names)} depths"
+    )
+    for feature in features:
+        stem = f"mds_{name}" if feature == label else f"mds_{name}_{feature}"
+        render_projection(
+            mds_points,
+            mds_labels,
+            feature,
+            mds_depths,
+            output,
+            stem,
+            run_title,
+            mds_text,
+            mean_label=label,
+            draw_means=name != "grid",
+            animate_depth=False,
+            axis_prefix="Shared MDS",
+        )
+
     # Sample i is the same prompt and label dictionary at every depth.
     payload = {
         "schema_version": 1,
@@ -1268,6 +1371,7 @@ def plot(
         "points_shape": list(coordinates.shape),
         "points_order": ["depth", "prompt", "principal_component"],
         "points": coordinates.tolist(),
+        "mds": mds_metadata,
     }
     if evaluation is not None:
         payload["evaluation"] = evaluation
@@ -1282,54 +1386,66 @@ def plot(
         summaries = evaluation["by_hops"]
         hops = [row["hops"] for row in summaries]
         figure, axis = plt.subplots(figsize=(7, 4))
-        axis.plot(
-            hops,
-            [row["accuracy"] for row in summaries],
-            "o-",
-            label="Unrestricted next token",
-        )
-        axis.plot(
-            hops,
-            [row["choice_accuracy"] for row in summaries],
-            "o--",
-            label="Valid-answer choice",
-        )
+        if name == "weekdays":
+            axis.bar(
+                ["Unrestricted next token", "Valid-answer choice"],
+                [
+                    evaluation["overall"]["accuracy"],
+                    evaluation["overall"]["choice_accuracy"],
+                ],
+            )
+        else:
+            axis.plot(
+                hops,
+                [row["accuracy"] for row in summaries],
+                "o-",
+                label="Unrestricted next token",
+            )
+            axis.plot(
+                hops,
+                [row["choice_accuracy"] for row in summaries],
+                "o--",
+                label="Valid-answer choice",
+            )
         axis.axhline(
             evaluation["choice_chance"],
             color="0.5",
             linestyle=":",
             label="Uniform random valid answer",
         )
-        axis.set(
-            xlabel="Required hops",
-            ylabel="Accuracy",
-            ylim=(0, 1.05),
-            xticks=hops,
-            title=run_title,
-        )
+        axis.set(ylabel="Accuracy", ylim=(0, 1.05), title=run_title)
+        if name == "weekdays":
+            axis.set_xlabel("All weekday prompts")
+        else:
+            axis.set(xlabel="Required hops", xticks=hops)
         axis.legend(fontsize=8)
         figure.tight_layout()
         figure.savefig(output / f"accuracy_{name}.png", dpi=160)
         plt.close(figure)
     if loop_readout is not None:
+        readout_groups = (
+            [{"hops": None, **loop_readout["overall"]}]
+            if name == "weekdays"
+            else loop_readout["by_hops"]
+        )
         panels = [
             ("mean_final_token_probability", "P(final-loop predicted token)"),
             ("mean_kl_to_final", "KL(loop || final), nats"),
         ]
-        if "mean_target_probability" in loop_readout["by_hops"][0]:
+        if "mean_target_probability" in readout_groups[0]:
             panels.insert(0, ("mean_target_probability", "P(correct target token)"))
         figure, axes = plt.subplots(
             1, len(panels), figsize=(5 * len(panels), 4), squeeze=False
         )
         for axis, (field, title) in zip(axes[0], panels):
-            for group in loop_readout["by_hops"]:
+            for group in readout_groups:
                 label = (
                     "All prompts" if group["hops"] is None else f"{group['hops']} hops"
                 )
                 axis.plot(loop_readout["loops"], group[field], ".-", label=label)
             axis.set(xlabel="Completed loops", ylabel=title, title=title)
             if "probability" in field:
-                maximum = max(max(group[field]) for group in loop_readout["by_hops"])
+                maximum = max(max(group[field]) for group in readout_groups)
                 axis.set_ylim(0, min(1, max(maximum * 1.1, 1e-12)))
                 axis.ticklabel_format(axis="y", style="sci", scilimits=(-3, 3))
             axis.xaxis.set_major_locator(
@@ -1587,7 +1703,13 @@ def main(argv=None):
             else None,
         )
         evaluation = (
-            evaluate_answers(predictions, labels, answer_ids, tokenizer)
+            evaluate_answers(
+                predictions,
+                labels,
+                answer_ids,
+                tokenizer,
+                group_by_hops=name != "weekdays",
+            )
             if answer_ids is not None
             else None
         )
