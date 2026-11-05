@@ -228,8 +228,8 @@ def build_relation_chain(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
     return build_hop_task("relation_chain", hops, samples_per_hop, seed)
 
 
-def build_cyclic(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
-    """Ordered rotations/reflections on the same seven-position ring in every example."""
+def build_cyclic_task(hops, samples_per_hop, seed, *, include_reflection):
+    """Show exactly the executed operations on a fixed seven-position ring."""
     hops = sorted(set(hops))
     if not hops or min(hops) < 0 or max(hops) > 9:
         raise ValueError("Hop counts must be between 0 and 9.")
@@ -238,10 +238,13 @@ def build_cyclic(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
     rng = np.random.default_rng(seed)
     prompts, labels = [], []
     for program_id in range((samples_per_hop + 6) // 7):
-        kinds = rng.choice(["forward", "backward", "reflect"], size=max(hops)).tolist()
-        # Every prefix of length >= 3 includes both directions and reflection.
-        if len(kinds) >= 3:
-            kinds[:3] = rng.permutation(["forward", "backward", "reflect"]).tolist()
+        operation_types = ["forward", "backward"]
+        if include_reflection:
+            operation_types.append("reflect")
+        kinds = rng.choice(operation_types, size=max(hops)).tolist()
+        # Longer programs include every allowed operation type near the start.
+        if len(kinds) >= len(operation_types):
+            kinds[: len(operation_types)] = rng.permutation(operation_types).tolist()
         operations = []
         for kind in kinds:
             if kind == "reflect":
@@ -250,26 +253,33 @@ def build_cyclic(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
                 steps = int(rng.integers(1, 7))
                 offset = steps if kind == "forward" else -steps
                 operations.append((f"Rotate {kind} {steps} positions.", offset))
-        instructions = (
-            "\n".join(
-                f"{index + 1}. {text}" for index, (text, _) in enumerate(operations)
-            )
-            or "None."
-        )
         for start in range(min(7, samples_per_hop - program_id * 7)):
             path = [start]
             for _, offset in operations:
                 path.append((-path[-1] if offset is None else path[-1] + offset) % 7)
             for count in hops:
+                applied = [text for text, _ in operations[:count]]
+                instructions = (
+                    "\n".join(
+                        f"{index + 1}. {text}" for index, text in enumerate(applied)
+                    )
+                    or "None; stay at the starting position."
+                )
+                reflection_rule = (
+                    "Reflect swaps 1 with 6, 2 with 5, and 3 with 4; 0 stays 0.\n"
+                    if include_reflection
+                    else ""
+                )
                 prompts.append(
                     "Positions form a ring: 0, 1, 2, 3, 4, 5, 6, then back to 0.\n"
                     "Forward adds positions; backward subtracts positions, wrapping around the ring.\n"
-                    "Reflect swaps 1 with 6, 2 with 5, and 3 with 4; 0 stays 0.\n"
-                    "Operations:\n" + instructions + "\n"
-                    f"Start at {start}. Apply only the first {count} operations in order.\n"
+                    + reflection_rule
+                    + f"Start at {start}.\nOperations:\n"
+                    + instructions
+                    + "\n"
+                    "Apply the listed operations in order.\n"
                     "Return only the final position (0-6), with no spaces or explanation.\nAnswer:"
                 )
-                applied = [text for text, _ in operations[:count]]
                 labels.append(
                     {
                         "answer": path[count],
@@ -287,6 +297,16 @@ def build_cyclic(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
                     }
                 )
     return prompts, labels
+
+
+def build_cyclic(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
+    """Ordered forward/backward rotations and reflections."""
+    return build_cyclic_task(hops, samples_per_hop, seed, include_reflection=True)
+
+
+def build_cyclic2(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
+    """Forward/backward rotations only; no reflection rules or operations."""
+    return build_cyclic_task(hops, samples_per_hop, seed, include_reflection=False)
 
 
 GRID_TOKENS = (
@@ -390,7 +410,8 @@ def build_grid(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
     return prompts, labels
 
 
-REASONING_TASKS = {"pointer_chase", "relation_chain", "cyclic", "grid"}
+CYCLIC_TASKS = {"cyclic", "cyclic2"}
+REASONING_TASKS = {"pointer_chase", "relation_chain", "grid", *CYCLIC_TASKS}
 
 
 # Add a builder returning (prompts, label dictionaries), then register it here.
@@ -406,6 +427,7 @@ EXPERIMENTS = {
     "pointer_chase": (build_pointer_chase, "answer"),
     "relation_chain": (build_relation_chain, "answer"),
     "cyclic": (build_cyclic, "answer"),
+    "cyclic2": (build_cyclic2, "answer"),
     "grid": (build_grid, "final_row"),
 }
 
@@ -420,6 +442,7 @@ PLOT_FEATURES = {
     "pointer_chase": ["answer", "final_state", "start", "hops"],
     "relation_chain": ["answer", "final_state", "start", "hops"],
     "cyclic": ["answer", "start", "hops"],
+    "cyclic2": ["answer", "start", "hops"],
     "grid": ["final_row", "final_col", "start_row", "start_col", "hops"],
 }
 
@@ -1203,7 +1226,7 @@ def main(argv=None):
         "--samples-per-hop",
         type=int,
         default=100,
-        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic: at least 7, preferably a multiple of 7.",
+        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic tasks: at least 7, preferably a multiple of 7.",
     )
     parser.add_argument(
         "--plot-features",
@@ -1363,12 +1386,16 @@ def main(argv=None):
                 "hops": sorted(set(args.hops)),
                 "samples_per_hop": args.samples_per_hop,
                 "seed": args.seed,
-                "state_count": 25 if name == "grid" else 7 if name == "cyclic" else 20,
+                "state_count": 25
+                if name == "grid"
+                else 7
+                if name in CYCLIC_TASKS
+                else 20,
                 "answer_rule": (
                     "word at final cell"
                     if name == "grid"
                     else "final_state"
-                    if name == "cyclic"
+                    if name in CYCLIC_TASKS
                     else "final_state % 10"
                 ),
                 "model_seed_rule": "seed + instance",
@@ -1379,7 +1406,7 @@ def main(argv=None):
                 tokenizer,
                 prompts,
                 labels,
-                answer_count=7 if name == "cyclic" else 10,
+                answer_count=7 if name in CYCLIC_TASKS else 10,
                 answer_texts=GRID_TOKENS if name == "grid" else None,
             )
             if recurrent_model and name in REASONING_TASKS

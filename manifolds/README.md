@@ -77,7 +77,7 @@ that a manifold exists.
 
 ## Multi-hop reasoning
 
-Three tasks require a single digit as the target next token:
+Four tasks require a single digit as the target next token:
 
 - `pointer_chase`: a shuffled table defines `next(0)` through `next(19)`.
   Starting from a state, follow `next` the requested number of times.
@@ -85,6 +85,7 @@ Three tasks require a single digit as the target next token:
   state, apply the requested prefix of a displayed operation sequence.
 - `cyclic`: rotate forward, rotate backward, and reflect on a fixed ring of
   seven positions. Return the final position, 0–6.
+- `cyclic2`: the same ring with forward and backward rotations only, without reflection.
 
 For example, if `next(2) = 5` and `next(5) = 8`, starting at 2 and taking two
 hops gives target `8`. A final state of 18 also gives target `8`: the response
@@ -125,10 +126,10 @@ captured recurrent states are not treated as output logits or decoded by probes.
 For Ouro and Huginn, each reasoning task also saves `accuracy_<task>.png`. It distinguishes strict
 **unrestricted next-token accuracy** from **digit-only choice accuracy**, which
 selects the highest-logit token among the task's valid digits (0–9 for lookup
-tasks, 0–6 for `cyclic`). The latter isolates reasoning from
+tasks, 0–6 for `cyclic` and `cyclic2`). The latter isolates reasoning from
 answer-format mistakes; it is not unrestricted generation accuracy. Uniform
 random valid-answer choice scores 10% for lookup tasks and 1/7 (about 14.3%)
-for `cyclic`. Scores, probabilities, answer-token IDs, and
+for both cyclic tasks. Scores, probabilities, answer-token IDs, and
 per-example predictions are saved in the existing PCA JSON under `evaluation`.
 They align with the prompt order. No additional activation files are written.
 
@@ -161,8 +162,9 @@ the task does not enforce one reasoning operation per recurrent loop.
 
 For example, start at 2, rotate forward 3, reflect, then rotate backward 2:
 `2 → 5 → 2 → 0`. The single-token target is `0`. Prompts describe the rules
-and list the full operation sequence; the question requests only its first
-`hops` operations. Intermediate solutions are stored only as JSON labels.
+and list exactly the `hops` operations to execute, with no unused suffix.
+Zero-hop prompts explicitly say to stay at the starting position. Prompt length
+therefore grows with hop count, which can also influence activation geometry. Intermediate solutions are stored only as JSON labels.
 
 ```bash
 python manifolds/manifold.py --model huginn --manifold cyclic --hops 0 1 2 4 8 --samples-per-hop 28
@@ -183,6 +185,31 @@ inside the model results folder. JSON labels include `start`, `answer`,
 `reflections`, `path`, and applied `operations`. The same native readout and
 full-vocabulary KL diagnostics apply. A shared cyclic task structure does not
 guarantee circular model activations; that is what the manifold analysis tests.
+
+### Cyclic2: rotations only
+
+`cyclic2` uses the same seven-position ring but only forward and backward
+rotations. It includes neither reflection instructions nor reflection operations.
+Programs with at least two operations begin with both directions in shuffled
+order. Like `cyclic`, each prompt shows exactly the operations to execute;
+underlying programs and starts remain paired across hop conditions.
+
+```bash
+python manifolds/manifold.py --model ouro --manifold cyclic cyclic2 --hops 0 1 2 4 8 --samples-per-hop 28
+python manifolds/manifold.py --model standard --manifold cyclic2 --hops 0 1 2 4 8 --samples-per-hop 28
+```
+
+The same seven-class answers, balancing, feature colorings, and saved path labels
+apply. `reflections` is always zero. Files use the `cyclic2` name, such as
+`all_cyclic2.png`, `sep_cyclic2.png`, `depth_cyclic2.gif`, and `pca_cyclic2.json`.
+Ouro/Huginn additionally retain accuracy and native loop-readout diagnostics;
+standard models save manifold outputs only. Rotations commute, so this easier
+variant can be solved by summing signed offsets modulo seven; it does not
+establish that the model executes the operations sequentially.
+
+Existing cyclic output files are preserved. Use a fresh `--output` to compare
+the revised prompts with earlier runs. Chat formatting and thinking prefills
+are unchanged by this task update.
 
 ## Native loop readouts
 
