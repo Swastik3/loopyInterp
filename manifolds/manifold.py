@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 MODEL_DIRECTORIES = {"ouro": "ouro-2.6b", "huginn": "huginn", "standard": "standard"}
 LOOPED_MODELS = {"ouro", "huginn"}
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+WEEKDAY_ANSWERS = tuple(f" {day}" for day in DAYS)
 
 
 def stream_dataset(name, *configs):
@@ -68,6 +69,41 @@ def build_days():
             labels.append(
                 {"day": day, "day_idx": day_index, "time": time, "time_idx": time_index}
             )
+    return prompts, labels
+
+
+def build_weekdays(hops=(1, 2, 4, 8)):
+    """Enumerate all starting weekdays and both directions for every day offset."""
+    hops = sorted(set(hops))
+    if not hops or min(hops) < 0 or max(hops) > 9:
+        raise ValueError("Weekday offsets must be between 0 and 9.")
+    prompts, labels = [], []
+    for start, day in enumerate(DAYS):
+        for direction_index, (direction, sign) in enumerate(
+            (("before", -1), ("after", 1))
+        ):
+            for count in hops:
+                answer = (start + sign * count) % len(DAYS)
+                unit = "day" if count == 1 else "days"
+                prompts.append(f"{count} {unit} {direction} {day} is")
+                labels.append(
+                    {
+                        "answer": answer,
+                        "day_idx": answer,
+                        "day": DAYS[answer],
+                        "start_day_idx": start,
+                        "start_day": day,
+                        "direction": direction,
+                        "offset": sign * count,
+                        "hops": count,
+                        "final_state": answer,
+                        "instance": start * 2 + direction_index,
+                        "path": [
+                            (start + sign * step) % len(DAYS)
+                            for step in range(count + 1)
+                        ],
+                    }
+                )
     return prompts, labels
 
 
@@ -412,7 +448,8 @@ def build_grid(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
 
 
 CYCLIC_TASKS = {"cyclic", "cyclic2"}
-REASONING_TASKS = {"pointer_chase", "relation_chain", "grid", *CYCLIC_TASKS}
+SEVEN_STATE_TASKS = CYCLIC_TASKS | {"weekdays"}
+REASONING_TASKS = {"pointer_chase", "relation_chain", "grid", *SEVEN_STATE_TASKS}
 
 
 # Add a builder returning (prompts, label dictionaries), then register it here.
@@ -422,6 +459,7 @@ EXPERIMENTS = {
     "temperature": (build_temperature, "fahrenheit"),
     "geography": (build_geography, "continent"),
     "days": (build_days, "day_idx"),
+    "weekdays": (build_weekdays, "day_idx"),
     "date": (build_date, "day_of_year"),
     "years": (build_years, "year"),
     "formality": (build_formality, "formality"),
@@ -438,6 +476,7 @@ PLOT_FEATURES = {
     "colors": ["hue", "lightness", "saturation"],
     "geography": ["latitude", "longitude", "continent"],
     "days": ["day_idx", "time_idx"],
+    "weekdays": ["day_idx", "start_day_idx", "offset", "direction"],
     "date": ["day_of_year", "month", "day"],
     "years": ["year", "decade", "decade_digit"],
     "pointer_chase": ["answer", "final_state", "start", "hops"],
@@ -1277,7 +1316,7 @@ def main(argv=None):
         "--samples-per-hop",
         type=int,
         default=100,
-        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic tasks: at least 7, preferably a multiple of 7.",
+        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic tasks: at least 7, preferably a multiple of 7. Weekdays always enumerates 14 examples per offset.",
     )
     parser.add_argument(
         "--plot-features",
@@ -1353,7 +1392,11 @@ def main(argv=None):
         builder = EXPERIMENTS[name][0]
         if name in REASONING_TASKS:
             try:
-                prompts, labels = builder(args.hops, args.samples_per_hop, args.seed)
+                prompts, labels = (
+                    builder(args.hops)
+                    if name == "weekdays"
+                    else builder(args.hops, args.samples_per_hop, args.seed)
+                )
             except ValueError as error:
                 parser.error(f"{name}: {error}")
         else:
@@ -1417,18 +1460,22 @@ def main(argv=None):
         if name in REASONING_TASKS:
             job_run["reasoning"] = {
                 "hops": sorted(set(args.hops)),
-                "samples_per_hop": args.samples_per_hop,
+                "samples_per_hop": 2 * len(DAYS)
+                if name == "weekdays"
+                else args.samples_per_hop,
                 "seed": args.seed,
                 "state_count": 25
                 if name == "grid"
                 else 7
-                if name in CYCLIC_TASKS
+                if name in SEVEN_STATE_TASKS
                 else 20,
                 "answer_rule": (
                     "word at final cell"
                     if name == "grid"
+                    else "weekday at (start_day_idx + offset) % 7"
+                    if name == "weekdays"
                     else "final_state"
-                    if name in CYCLIC_TASKS
+                    if name in SEVEN_STATE_TASKS
                     else "final_state % 10"
                 ),
                 "model_seed_rule": "seed + instance",
@@ -1439,8 +1486,14 @@ def main(argv=None):
                 tokenizer,
                 prompts,
                 labels,
-                answer_count=7 if name in CYCLIC_TASKS else 10,
-                answer_texts=GRID_TOKENS if name == "grid" else None,
+                answer_count=7 if name in SEVEN_STATE_TASKS else 10,
+                answer_texts=(
+                    GRID_TOKENS
+                    if name == "grid"
+                    else WEEKDAY_ANSWERS
+                    if name == "weekdays"
+                    else None
+                ),
             )
             if recurrent_model and name in REASONING_TASKS
             else None

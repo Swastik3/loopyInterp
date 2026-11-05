@@ -219,6 +219,41 @@ formatting for Ouro/Huginn. A tokenizer must provide a chat template to run
 Rerunning a task replaces its result folder, including old plots, JSON, GIF,
 and manually created HTML. Use a different `--output` to retain earlier runs.
 
+### Weekday offsets
+
+`weekdays` is a generated weekday arithmetic task, separate from the reference's
+`days` task. Its raw prompts have the form `3 days before Monday is` or
+`2 days after Friday is`. For N=1, the prompt uses singular `day`. There are no
+chat wrappers, instructions, answer headers, or appended answers.
+
+```bash
+python manifolds/manifold.py --model ouro --manifold weekdays --hops 0 1 2 4 8
+python manifolds/manifold.py --model standard --manifold weekdays --hops 0 1 2 4 8
+```
+
+`--hops` selects the day offsets N (0–9, default 1, 2, 4, 8). Every N includes
+all seven starting days with both `before` and `after`, yielding exactly 14
+examples per N and balanced answers. The task is exhaustive and deterministic;
+`--samples-per-hop` does not change it. Zero days returns the starting weekday.
+Offsets wrap modulo seven, including across week boundaries.
+
+Targets are weekday names with a leading space, e.g. ` Thursday`, so they
+naturally complete `3 days after Monday is`. All seven are checked as single
+answer tokens at the actual prompt boundary for Ouro/Huginn. Their accuracy and
+native loop readouts use these seven candidates; valid-answer chance is 1/7.
+Standard models continue to save manifold outputs only.
+
+Static color views show the answer weekday (`day_idx`), starting weekday
+(`start_day_idx`), signed offset (`offset`), and direction (`direction`) using
+one shared PCA projection. Labels also retain weekday names, N as `hops`, and
+the intermediate daily path. Weekday indices are Monday=0 through Sunday=6.
+Results go in `manifolds/results/<model>/weekdays/`, with the usual replacement
+behavior and manual viewer, for example:
+
+```bash
+python manifolds/viewer.py manifolds/results/ouro/weekdays/pca_weekdays.json
+```
+
 ## Native loop readouts
 
 Ouro and Huginn runs now read out every completed loop by default:
