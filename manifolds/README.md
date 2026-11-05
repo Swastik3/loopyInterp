@@ -486,7 +486,18 @@ selects a depth or **All depths**; **Play** advances through depths and **Pause*
 stops playback. In the all-depths view, click legend entries to hide/show loops.
 PCA axes, coordinate limits, and color ranges stay fixed; changing depth keeps
 the current camera angle. The top three variance percentages appear in the title.
-The interactive view displays individual points without the static plots' mean lines.
+The feature picker lives in a responsive toolbar above the plot, outside the
+Plotly canvas, so its native dropdown is not clipped by the chart. Enable
+**Centroids by feature** to replace each depth's individual points with one
+centroid per selected feature value. Changing the feature while enabled regroups
+the centroids. Hover shows the group value and prompt count. Disable it to
+restore the individual points. Both modes keep the same PCA axes, camera,
+color scale, depth selection, and animation controls; no connection lines are
+added.
+
+Centroids are computed locally from saved PCA points, so the toggle also works
+with older JSON files that lack a `centroids` section. No model or PCA refit is
+needed, and labels containing lists (such as paths) remain excluded.
 
 Create viewers from existing JSON files without loading a model or fitting PCA:
 
@@ -497,8 +508,9 @@ python manifolds/viewer.py manifolds/results/huginn/days/pca_days.json manifolds
 
 The HTML is written beside each JSON by default. `--output` selects another
 parent directory, with model and task subfolders added as usual. `--label month` can
-recolor an existing date JSON using its saved month labels. Existing HTML is
-protected, so choose a different `--output` when regenerating a viewer.
+recolor an existing date JSON using its saved month labels. Rerunning the viewer
+replaces its generated HTML; it does not modify the JSON, PNGs, or GIF. Regenerate
+older HTML to get the toolbar and centroid toggle without rerunning inference.
 
 Defaults: Ouro 4 loops, Huginn 32 loops. Loop capture observes the last shared
 block's raw output, before outer normalization. Huginn's prelude and coda are

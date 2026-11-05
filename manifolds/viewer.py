@@ -13,6 +13,85 @@ HERE = Path(__file__).resolve().parent
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
+VIEWER_SCRIPT = r"""
+const graph = document.getElementById('manifold-plot');
+const featureData = __FEATURE_DATA__;
+const featurePicker = document.getElementById('feature-picker');
+const centroidToggle = document.getElementById('centroid-toggle');
+const status = document.getElementById('view-status');
+const original = graph.data.map(trace => ({
+    x: Array.from(trace.x), y: Array.from(trace.y), z: Array.from(trace.z),
+    text: Array.from(trace.text)
+}));
+const centroidCache = new Map();
+
+function centroidPoints(feature) {
+    if (!centroidCache.has(feature)) {
+        const groups = featureData[feature].groups;
+        const points = original.map(trace => {
+            const coordinates = groups.map(group => {
+                const sum = [0, 0, 0];
+                for (const index of group.indices) {
+                    sum[0] += trace.x[index];
+                    sum[1] += trace.y[index];
+                    sum[2] += trace.z[index];
+                }
+                return sum.map(value => value / group.indices.length);
+            });
+            return {
+                x: coordinates.map(point => point[0]),
+                y: coordinates.map(point => point[1]),
+                z: coordinates.map(point => point[2]),
+                text: groups.map(group => group.hover)
+            };
+        });
+        centroidCache.set(feature, points);
+    }
+    return centroidCache.get(feature);
+}
+
+// Serialize updates so quick changes cannot leave colors and grouping out of sync.
+let updates = Promise.resolve();
+function updateView() {
+    const feature = featurePicker.value;
+    const centroids = centroidToggle.checked;
+    updates = updates.then(async () => {
+        const settings = featureData[feature];
+        const points = centroids ? centroidPoints(feature) : original;
+        const colors = centroids
+            ? settings.groups.map(group => group.color) : settings.colors;
+        await Plotly.restyle(graph, {
+            x: points.map(trace => trace.x),
+            y: points.map(trace => trace.y),
+            z: points.map(trace => trace.z),
+            text: points.map(trace => trace.text),
+            'marker.color': points.map(() => colors),
+            'marker.size': centroids ? 7 : 3,
+            'marker.opacity': centroids ? 0.95 : 0.65
+        });
+        await Plotly.relayout(graph, {coloraxis: settings.coloraxis});
+        status.textContent = centroids
+            ? `Centroids by ${feature}: ${settings.groups.length} groups per depth`
+            : `Individual points colored by ${feature}`;
+    }).catch(error => {
+        status.textContent = `Could not update view: ${error.message}`;
+        console.error(error);
+    });
+}
+featurePicker.addEventListener('change', updateView);
+centroidToggle.addEventListener('change', updateView);
+
+function resizePlot() {
+    const toolbar = document.getElementById('viewer-toolbar');
+    graph.style.height = `${Math.max(520, window.innerHeight - toolbar.offsetHeight)}px`;
+    Plotly.Plots.resize(graph);
+}
+new ResizeObserver(resizePlot).observe(document.getElementById('viewer-toolbar'));
+window.addEventListener('resize', resizePlot);
+resizePlot();
+"""
+
+
 def color_settings(labels, label):
     """Return marker values and a shared color scale for one scalar feature."""
     values = np.asarray([row[label] for row in labels])
@@ -25,7 +104,7 @@ def color_settings(labels, label):
             np.linspace(0, len(categories) - 1, min(12, len(categories))).astype(int)
         )
         colorbar.update(
-            tickvals=ticks,
+            tickvals=ticks.tolist(),
             ticktext=[
                 DAYS[int(categories[index])]
                 if label == "day_idx"
@@ -64,19 +143,28 @@ def write_interactive(payload, path):
     if label not in features:
         raise ValueError(f"Color feature {label!r} must be a saved scalar label.")
     color, coloraxis = color_settings(labels, label)
-    color_buttons = []
+    feature_data = {}
     for feature in features:
         feature_colors, settings = color_settings(labels, feature)
-        color_buttons.append(
-            {
-                "label": feature,
-                "method": "update",
-                "args": [
-                    {"marker.color": [feature_colors] * len(depths)},
-                    {"coloraxis": settings},
-                ],
-            }
+        values, indices = np.unique(
+            [row[feature] for row in labels], return_inverse=True
         )
+        groups = []
+        for index, value in enumerate(values):
+            members = np.flatnonzero(indices == index).tolist()
+            value_text = DAYS[int(value)] if feature == "day_idx" else str(value)
+            groups.append(
+                {
+                    "indices": members,
+                    "color": feature_colors[members[0]],
+                    "hover": f"{escape(feature)}: {escape(value_text)}<br>Prompts: {len(members)}",
+                }
+            )
+        feature_data[feature] = {
+            "colors": feature_colors,
+            "coloraxis": settings,
+            "groups": groups,
+        }
     hover = [
         escape(prompt).replace("\n", "<br>")
         + "<br>"
@@ -89,9 +177,9 @@ def write_interactive(payload, path):
     for index, depth in enumerate(depths):
         figure.add_trace(
             go.Scatter3d(
-                x=points[index, :, 0],
-                y=points[index, :, 1],
-                z=points[index, :, 2],
+                x=points[index, :, 0].tolist(),
+                y=points[index, :, 1].tolist(),
+                z=points[index, :, 2].tolist(),
                 mode="markers",
                 name=escape(depth),
                 text=hover,
@@ -157,7 +245,7 @@ def write_interactive(payload, path):
         coloraxis=coloraxis,
         legend={"title": {"text": "Captured depth"}, "x": 1.02},
         margin={"l": 140, "r": 160, "t": 100, "b": 150},
-        height=800,
+        autosize=True,
         sliders=[
             {
                 "active": 0,
@@ -167,13 +255,6 @@ def write_interactive(payload, path):
             }
         ],
         updatemenus=[
-            {
-                "type": "dropdown",
-                "x": 0.4,
-                "y": -0.18,
-                "active": features.index(label),
-                "buttons": color_buttons,
-            },
             {
                 "type": "buttons",
                 "direction": "left",
@@ -207,13 +288,56 @@ def write_interactive(payload, path):
             },
         ],
     )
-    figure.write_html(
-        path,
+    # Native HTML controls live outside Plotly's SVG and cannot be clipped by it.
+    options = "".join(
+        f'<option value="{escape(feature, quote=True)}"'
+        + (" selected" if feature == label else "")
+        + f">{escape(feature)}</option>"
+        for feature in features
+    )
+    feature_json = json.dumps(feature_data, ensure_ascii=True, allow_nan=False).replace(
+        "<", "\\u003c"
+    )
+    script = VIEWER_SCRIPT.replace("__FEATURE_DATA__", feature_json)
+    chart = figure.to_html(
         include_plotlyjs=True,
-        full_html=True,
+        full_html=False,
         auto_play=False,
+        div_id="manifold-plot",
+        default_width="100%",
+        default_height="700px",
+        post_script=script,
         config={"scrollZoom": True, "displaylogo": False, "responsive": True},
     )
+    document = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{escape(payload["manifold"])} manifold viewer</title>
+<style>
+body {{ margin: 0; font: 14px system-ui, sans-serif; background: white; }}
+#viewer-toolbar {{ position: sticky; top: 0; z-index: 10000; display: flex;
+    align-items: center; flex-wrap: wrap; gap: 12px 20px; padding: 12px 16px;
+    background: white; border-bottom: 1px solid #ddd; }}
+#viewer-toolbar label {{ display: flex; align-items: center; gap: 8px; }}
+#feature-picker {{ font: inherit; padding: 6px; min-width: 160px;
+    max-width: min(360px, 65vw); }}
+#centroid-toggle {{ width: 18px; height: 18px; }}
+#view-status {{ color: #555; }}
+</style>
+</head>
+<body>
+<div id="viewer-toolbar" role="group" aria-label="Manifold display options">
+<label for="feature-picker">Feature <select id="feature-picker">{options}</select></label>
+<label for="centroid-toggle"><input id="centroid-toggle" type="checkbox">Centroids by feature</label>
+<span id="view-status" role="status">Individual points colored by {escape(label)}</span>
+</div>
+{chart}
+</body>
+</html>
+"""
+    Path(path).write_text(document, encoding="utf-8")
 
 
 def main(argv=None):
@@ -245,10 +369,6 @@ def main(argv=None):
         ).resolve()
         if not destination.is_relative_to(HERE):
             parser.error("All outputs must stay within the manifolds directory.")
-        if destination.exists():
-            parser.error(
-                f"Viewer already exists: {destination}; choose another --output."
-            )
         destination.parent.mkdir(parents=True, exist_ok=True)
         write_interactive(payload, destination)
         print(f"Saved interactive viewer to {destination}")
