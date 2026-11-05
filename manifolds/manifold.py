@@ -21,6 +21,10 @@ MODEL_DIRECTORIES = {"ouro": "ouro-2.6b", "huginn": "huginn", "standard": "stand
 LOOPED_MODELS = {"ouro", "huginn"}
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 WEEKDAY_ANSWERS = tuple(f" {day}" for day in DAYS)
+CHAT_INSTRUCTIONS = {
+    "cyclic2": "Return exactly one digit, 0-6. No explanation or reasoning.",
+    "weekdays": "Return only the weekday name. No explanation or reasoning.",
+}
 
 
 def stream_dataset(name, *configs):
@@ -72,17 +76,14 @@ def build_days():
     return prompts, labels
 
 
-def build_weekdays(hops=(1, 2, 4, 8)):
-    """Enumerate all starting weekdays and both directions for every day offset."""
-    hops = sorted(set(hops))
-    if not hops or min(hops) < 0 or max(hops) > 9:
-        raise ValueError("Weekday offsets must be between 0 and 9.")
+def build_weekdays():
+    """Fixed 210 examples: 0–14 days, seven starts, and both directions."""
     prompts, labels = [], []
     for start, day in enumerate(DAYS):
         for direction_index, (direction, sign) in enumerate(
             (("before", -1), ("after", 1))
         ):
-            for count in hops:
+            for count in range(15):
                 answer = (start + sign * count) % len(DAYS)
                 unit = "day" if count == 1 else "days"
                 prompts.append(f"{count} {unit} {direction} {day} is")
@@ -515,15 +516,16 @@ def single_token_answers(
 
 
 def format_prompts(name, prompts, tokenizer):
-    """Only cyclic2 uses the tokenizer's chat format; all other tasks stay raw."""
-    if name != "cyclic2":
+    """Chat-format only the tasks explicitly listed in CHAT_INSTRUCTIONS."""
+    instruction = CHAT_INSTRUCTIONS.get(name)
+    if instruction is None:
         return prompts
     return [
         tokenizer.apply_chat_template(
             [
                 {
                     "role": "system",
-                    "content": "Return exactly one digit, 0-6. No explanation or reasoning.",
+                    "content": instruction,
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -532,6 +534,19 @@ def format_prompts(name, prompts, tokenizer):
         )
         for prompt in prompts
     ]
+
+
+def weekday_answer_texts(tokenizer):
+    """Prefer bare chat replies; fall back to single-token space-prefixed words."""
+    for candidates in (tuple(DAYS), WEEKDAY_ANSWERS):
+        if all(
+            len(tokenizer.encode(text, add_special_tokens=False)) == 1
+            for text in candidates
+        ):
+            return candidates
+    raise ValueError(
+        "This tokenizer cannot encode all seven weekday answers as single tokens."
+    )
 
 
 def task_output_directory(root, name):
@@ -717,8 +732,21 @@ def loop_distribution_summary(log_probs, answer_ids):
         .sum(dim=-1, dtype=torch.float64)
         .clamp_min(0)
     )
+
+    def reciprocal_rank(token):
+        # Competition ranks: tied tokens share the best rank of their tie group.
+        scores = log_probs[:, token : token + 1]
+        ranks = 1 + (log_probs > scores).sum(dim=-1)
+        return ranks.double().reciprocal()
+
     return {
         "final_token_id": final_token,
+        "final_token_reciprocal_rank": reciprocal_rank(final_token).tolist(),
+        "answer_reciprocal_ranks": torch.stack(
+            [reciprocal_rank(token) for token in answer_ids], dim=1
+        ).tolist()
+        if answer_ids is not None
+        else None,
         "final_token_probability": probabilities[:, final_token].tolist(),
         "kl_to_final": kl.tolist(),
         "top_token_ids": log_probs.argmax(dim=-1).tolist(),
@@ -906,7 +934,7 @@ def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_na
         record = {
             key: value
             for key, value in readout.items()
-            if key != "answer_probabilities"
+            if key not in {"answer_probabilities", "answer_reciprocal_ranks"}
         }
         record["final_token_text"] = tokenizer.decode([record["final_token_id"]])
         record["top_token_texts"] = [
@@ -918,24 +946,44 @@ def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_na
             record["target_probability"] = [
                 values[row["answer"]] for values in readout["answer_probabilities"]
             ]
+            record["target_reciprocal_rank"] = [
+                values[row["answer"]] for values in readout["answer_reciprocal_ranks"]
+            ]
         examples.append(record)
-    groups = sorted({row["hops"] for row in examples})
-    summaries = []
-    for hops in groups:
-        group = [row for row in examples if row["hops"] == hops]
-        summary = {"hops": hops, "count": len(group)}
-        for field in ("final_token_probability", "kl_to_final", "target_probability"):
+
+    def summarize_group(group):
+        summary = {"count": len(group)}
+        for field in (
+            "final_token_probability",
+            "kl_to_final",
+            "target_probability",
+            "final_token_reciprocal_rank",
+            "target_reciprocal_rank",
+        ):
             if field in group[0]:
                 summary[f"mean_{field}"] = np.mean(
                     [row[field] for row in group], axis=0
                 ).tolist()
-        summaries.append(summary)
+        return summary
+
+    groups = sorted({row["hops"] for row in examples})
+    summaries = [
+        {
+            "hops": hops,
+            **summarize_group([row for row in examples if row["hops"] == hops]),
+        }
+        for hops in groups
+    ]
     return {
         "method": "RMSNorm then lm_head"
         if model_name == "ouro"
         else "predict_from_latents: norm, full-sequence coda, norm, lm_head",
         "loops": list(range(1, len(examples[0]["kl_to_final"]) + 1)),
-        "probability_scope": "full vocabulary, not restricted to digits",
+        "probability_scope": "full vocabulary, not restricted to valid answers",
+        "rank_scope": "full vocabulary",
+        "rank_definition": "1 + number of tokens with a strictly higher score; ties share best rank",
+        "reciprocal_rank_definition": "1 / rank, computed per prompt before averaging",
+        "overall": summarize_group(examples),
         "kl_direction": "D_KL(p_loop || p_final)",
         "kl_units": "nats",
         "aggregation": "compute KL per prompt before averaging; final-token curves follow each prompt's final argmax token",
@@ -1293,6 +1341,32 @@ def plot(
         figure.savefig(output / f"readout_{name}.png", dpi=160)
         plt.close(figure)
 
+        figure, axis = plt.subplots(figsize=(8, 4))
+        for field, title in (
+            ("mean_final_token_reciprocal_rank", "Final-loop predicted token"),
+            ("mean_target_reciprocal_rank", "Correct target token"),
+        ):
+            if field in loop_readout["overall"]:
+                axis.plot(
+                    loop_readout["loops"],
+                    loop_readout["overall"][field],
+                    ".-",
+                    label=title,
+                )
+        axis.set(
+            xlabel="Completed loops",
+            ylabel="Mean reciprocal rank",
+            ylim=(0, 1.05),
+            title=run_title + " | full-vocabulary rank",
+        )
+        axis.xaxis.set_major_locator(
+            matplotlib.ticker.MaxNLocator(nbins=8, integer=True)
+        )
+        axis.legend()
+        figure.tight_layout()
+        figure.savefig(output / f"reciprocal_rank_{name}.png", dpi=160)
+        plt.close(figure)
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1310,13 +1384,13 @@ def main(argv=None):
         nargs="+",
         type=int,
         default=[1, 2, 4, 8],
-        help="Required hops for reasoning tasks; 0-9. Zero is a direct-answer control.",
+        help="Required hops for configurable reasoning tasks; 0-9. Zero is a direct-answer control. Weekdays uses fixed offsets 0-14.",
     )
     parser.add_argument(
         "--samples-per-hop",
         type=int,
         default=100,
-        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic tasks: at least 7, preferably a multiple of 7. Weekdays always enumerates 14 examples per offset.",
+        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic tasks: at least 7, preferably a multiple of 7. Weekdays uses a fixed dataset and ignores these sampling options.",
     )
     parser.add_argument(
         "--plot-features",
@@ -1393,7 +1467,7 @@ def main(argv=None):
         if name in REASONING_TASKS:
             try:
                 prompts, labels = (
-                    builder(args.hops)
+                    builder()
                     if name == "weekdays"
                     else builder(args.hops, args.samples_per_hop, args.seed)
                 )
@@ -1456,10 +1530,12 @@ def main(argv=None):
     for name, prompts, labels, label, features in jobs:
         prompts = format_prompts(name, prompts, tokenizer)
         job_run = dict(run)
-        job_run["prompt_format"] = "chat_template" if name == "cyclic2" else "raw"
+        job_run["prompt_format"] = (
+            "chat_template" if name in CHAT_INSTRUCTIONS else "raw"
+        )
         if name in REASONING_TASKS:
             job_run["reasoning"] = {
-                "hops": sorted(set(args.hops)),
+                "hops": sorted({row["hops"] for row in labels}),
                 "samples_per_hop": 2 * len(DAYS)
                 if name == "weekdays"
                 else args.samples_per_hop,
@@ -1490,7 +1566,7 @@ def main(argv=None):
                 answer_texts=(
                     GRID_TOKENS
                     if name == "grid"
-                    else WEEKDAY_ANSWERS
+                    else weekday_answer_texts(tokenizer)
                     if name == "weekdays"
                     else None
                 ),

@@ -207,10 +207,11 @@ standard models save manifold outputs only. Rotations commute, so this easier
 variant can be solved by summing signed offsets modulo seven; it does not
 establish that the model executes the operations sequentially.
 
-Only `cyclic2` wraps prompts with the selected tokenizer's chat template:
+`cyclic2` wraps prompts with the selected tokenizer's chat template:
 a system message requesting exactly one digit (0–6), then the task as the user
 message, followed by the assistant generation header. No `<think>` prefill or
-thinking-mode flag is added. Every other task keeps its raw prompt unchanged.
+thinking-mode flag is added. `weekdays` also uses chat formatting, with a weekday-specific system instruction;
+all other tasks keep their raw prompts unchanged.
 The saved `prompts` are the actual strings sent to the model; `run.prompt_format`
 records `chat_template` or `raw`. Answer-token boundaries are checked after
 formatting for Ouro/Huginn. A tokenizer must provide a chat template to run
@@ -221,34 +222,37 @@ and manually created HTML. Use a different `--output` to retain earlier runs.
 
 ### Weekday offsets
 
-`weekdays` is a generated weekday arithmetic task, separate from the reference's
-`days` task. Its raw prompts have the form `3 days before Monday is` or
-`2 days after Friday is`. For N=1, the prompt uses singular `day`. There are no
-chat wrappers, instructions, answer headers, or appended answers.
+`weekdays` deterministically generates 210 examples: every offset N from 0 to
+14, all seven starting weekdays, and both `before` and `after`. It takes no
+dataset arguments. `--hops` and `--samples-per-hop` do not change this task.
 
 ```bash
-python manifolds/manifold.py --model ouro --manifold weekdays --hops 0 1 2 4 8
-python manifolds/manifold.py --model standard --manifold weekdays --hops 0 1 2 4 8
+python manifolds/manifold.py --model ouro --manifold weekdays
+python manifolds/manifold.py --model standard --manifold weekdays
 ```
 
-`--hops` selects the day offsets N (0–9, default 1, 2, 4, 8). Every N includes
-all seven starting days with both `before` and `after`, yielding exactly 14
-examples per N and balanced answers. The task is exhaustive and deterministic;
-`--samples-per-hop` does not change it. Zero days returns the starting weekday.
-Offsets wrap modulo seven, including across week boundaries.
+The user messages have the form `3 days before Monday is` or
+`2 days after Friday is`, with singular `day` for N=1. They are wrapped in the
+selected tokenizer's chat template with the system instruction "Return only
+the weekday name. No explanation or reasoning." and an assistant generation
+header. No thinking prefill is added. Zero days returns the starting weekday;
+offsets wrap across week boundaries. Each N has exactly 14 examples and balanced
+answers. This remains separate from the reference's descriptive `days` task.
 
-Targets are weekday names with a leading space, e.g. ` Thursday`, so they
-naturally complete `3 days after Monday is`. All seven are checked as single
-answer tokens at the actual prompt boundary for Ouro/Huginn. Their accuracy and
-native loop readouts use these seven candidates; valid-answer chance is 1/7.
-Standard models continue to save manifold outputs only.
+For Ouro/Huginn, answer candidates prefer bare weekday names when all seven are
+single tokens; otherwise they use leading-space variants. Ouro supports the
+bare names. Huginn uses the leading-space variants because its bare Saturday
+and Sunday names span multiple tokens. All seven candidates are checked at the
+actual formatted prompt boundary, and their exact strings/IDs are saved in the
+evaluation JSON. Reciprocal ranks refer to those exact tokens. Valid-answer
+chance is 1/7. Standard models continue to save manifold outputs only.
 
-Static color views show the answer weekday (`day_idx`), starting weekday
-(`start_day_idx`), signed offset (`offset`), and direction (`direction`) using
-one shared PCA projection. Labels also retain weekday names, N as `hops`, and
-the intermediate daily path. Weekday indices are Monday=0 through Sunday=6.
-Results go in `manifolds/results/<model>/weekdays/`, with the usual replacement
-behavior and manual viewer, for example:
+Color views show the answer weekday (`day_idx`), starting weekday
+(`start_day_idx`), signed offset (`offset`), and direction (`direction`) in one
+shared PCA projection. Labels retain weekday names, N as `hops`, and the daily
+path. Indices run Monday=0 through Sunday=6. Results go in
+`manifolds/results/<model>/weekdays/`, with the existing task-folder replacement
+behavior and manual viewer:
 
 ```bash
 python manifolds/viewer.py manifolds/results/ouro/weekdays/pca_weekdays.json
@@ -326,6 +330,26 @@ copies. Hugging Face may store dataset metadata under `manifolds/data/`.
 Internet access is required for those three experiments. Raw activations are
 not cached. The training split is only the source of inputs;
 there is no model training, probe fitting, or train/test experiment split.
+
+### Reciprocal token rank
+
+When native loop readouts are enabled, `reciprocal_rank_<task>.png` plots two
+curves averaged across prompts: the correct target token (where available),
+and each prompt's final-loop argmax token followed back through earlier loops.
+The latter is held fixed per prompt, rather than changing to each loop's argmax.
+Both use the full vocabulary, not only valid answers. The final-token curve
+ends at 1; the correct-token curve need not.
+
+Rank is `1 + number of tokens with a strictly higher score`, so ties share the
+best rank in their group. Reciprocal rank is `1 / rank`: 1 for rank 1, 0.5 for
+rank 2, 0.1 for rank 10. The plot reports mean reciprocal rank (MRR), averaging
+per-prompt reciprocals rather than taking the reciprocal of an average rank.
+
+The existing PCA JSON's `loop_readout` section saves per-example
+`final_token_reciprocal_rank` and `target_reciprocal_rank`, plus overall and
+per-hop means. Full logits and raw activations are not saved. These diagnostics
+apply only to Ouro/Huginn and are omitted with `--no-loop-readout`; standard
+models remain manifold-only.
 
 ## Plots and capture
 
