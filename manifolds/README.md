@@ -410,6 +410,38 @@ the fitting population. `pca.explained_variance_ratio` retains its unrounded fra
 `run` records the checkpoint path, loop count, capture mode, dtype, device,
 token limit, and seed. No full-dimensional hidden states are included.
 
+### PCA centroid views
+
+Each plotted feature also gets centroid-only PCA figures:
+`all_centroid_<task>_<feature>.png` overlays all depths, and
+`sep_centroid_<task>_<feature>.png` shows one panel per depth. A centroid is the
+mean of every prompt sharing that exact feature value, computed separately at
+each depth **after** the existing shared PCA projection. PCA is not refitted.
+For example, weekday `day_idx` produces seven points per depth, while
+`direction` produces two. These are exact-value groups, not numerical bins.
+
+The views use larger centroid markers, the same PCA axes, limits, camera, and
+variance annotations as the individual-point views. Numeric group guides follow
+feature-value order (weekday groups form a closed ring); categorical groups are
+not connected by an arbitrary ordering. Only centroids are scattered, without
+the original point cloud. Existing individual-point plots, PCA GIF, and MDS
+views remain available.
+
+Centroids are generated automatically for the task's selected plot features.
+Use the existing `--plot-features` option to select additional features; the
+primary feature is always included. No new argument is required.
+
+```bash
+python manifolds/manifold.py --model ouro --manifold weekdays
+# Only the primary day_idx feature and its centroid views:
+python manifolds/manifold.py --model ouro --manifold weekdays --plot-features day_idx
+```
+
+`pca_<task>.json` includes `centroids[feature]`, with sorted group `values`,
+per-group `counts`, and `points[depth][feature_value][component]`. The saved
+coordinates use exactly the same PCA basis as the top-level points. No raw
+activations or extra centroid GIF/HTML files are written.
+
 ### MDS views
 
 Every task also saves `all_mds_<task>.png` and `sep_mds_<task>.png`, plus the

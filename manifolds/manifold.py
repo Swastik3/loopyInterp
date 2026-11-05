@@ -1017,6 +1017,8 @@ def render_projection(
     draw_means=True,
     animate_depth=True,
     axis_prefix="Shared PC",
+    centroid_only=False,
+    bounds_coordinates=None,
 ):
     """Recolor fixed coordinates; guide lines always use the primary feature."""
     import matplotlib
@@ -1063,8 +1065,10 @@ def render_projection(
         )
         for index in legend_indices
     ]
+    bounds_source = coordinates if bounds_coordinates is None else bounds_coordinates
     bounds = [
-        (coordinates[:, :, dim].min(), coordinates[:, :, dim].max()) for dim in range(3)
+        (bounds_source[:, :, dim].min(), bounds_source[:, :, dim].max())
+        for dim in range(3)
     ]
     bounds = [
         (low - max((high - low) * 0.08, 1e-5), high + max((high - low) * 0.08, 1e-5))
@@ -1089,7 +1093,12 @@ def render_projection(
 
     def draw_depth(axis, index):
         points = coordinates[index]
-        axis.scatter(*points.T, color=point_colors, s=10, alpha=0.65)
+        axis.scatter(
+            *points.T,
+            color=point_colors,
+            s=60 if centroid_only else 10,
+            alpha=0.95 if centroid_only else 0.65,
+        )
         if draw_means and not guide_categorical:
             axis.plot(*means[index, order].T, color="0.5", linewidth=1)
         setup(axis)
@@ -1099,7 +1108,12 @@ def render_projection(
     axis = figure.add_subplot(projection="3d")
     norm = matplotlib.colors.Normalize(1, max(2, len(depth_names)))
     for index, points in enumerate(coordinates):
-        axis.scatter(*points.T, color=point_colors, s=7, alpha=0.18)
+        axis.scatter(
+            *points.T,
+            color=point_colors,
+            s=40 if centroid_only else 7,
+            alpha=0.8 if centroid_only else 0.18,
+        )
         depth_color = plt.get_cmap("viridis")(norm(index + 1))
         if draw_means:
             if guide_categorical:
@@ -1186,6 +1200,18 @@ def render_projection(
     print(f"Saving depth animation: {len(depth_names)} frames", flush=True)
     animation.save(output / f"depth_{name}.gif", writer=PillowWriter(fps=2), dpi=100)
     plt.close(figure)
+
+
+def feature_centroids(coordinates, sample_labels, feature):
+    """Average projected points per feature value, independently at every depth."""
+    values, indices, counts = np.unique(
+        [row[feature] for row in sample_labels], return_inverse=True, return_counts=True
+    )
+    centroids = np.stack(
+        [coordinates[:, indices == index].mean(axis=1) for index in range(len(values))],
+        axis=1,
+    )
+    return centroids, values.tolist(), counts.tolist()
 
 
 def fit_mds(activations, sample_labels, label):
@@ -1303,6 +1329,7 @@ def plot(
         f"{run['dtype']} | seed {run['seed']}"
     )
     features = plot_features or [label]
+    centroid_metadata = {}
     for feature in features:
         stem = name if feature == label else f"{name}_{feature}"
         render_projection(
@@ -1317,6 +1344,32 @@ def plot(
             mean_label=label,
             draw_means=name != "grid",
             animate_depth=feature == label,
+        )
+
+        centroids, values, counts = feature_centroids(
+            coordinates, sample_labels, feature
+        )
+        centroid_metadata[feature] = {
+            "space": "same shared PCA basis; averaged after projection",
+            "values": values,
+            "counts": counts,
+            "points_order": ["depth", "feature_value", "principal_component"],
+            "points_shape": list(centroids.shape),
+            "points": centroids.tolist(),
+        }
+        render_projection(
+            centroids,
+            [{feature: value} for value in values],
+            feature,
+            depth_names,
+            output,
+            f"centroid_{name}_{feature}",
+            run_title + f" | centroids by {feature}",
+            variance_text,
+            mean_label=feature,
+            animate_depth=False,
+            centroid_only=True,
+            bounds_coordinates=coordinates,
         )
 
     mds_points, mds_metadata = fit_mds(activations, sample_labels, label)
@@ -1372,6 +1425,7 @@ def plot(
         "points_order": ["depth", "prompt", "principal_component"],
         "points": coordinates.tolist(),
         "mds": mds_metadata,
+        "centroids": centroid_metadata,
     }
     if evaluation is not None:
         payload["evaluation"] = evaluation
