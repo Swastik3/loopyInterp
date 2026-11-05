@@ -81,13 +81,13 @@ def build_days():
 
 
 def build_weekdays():
-    """Fixed 210 examples: 0–14 days, seven starts, and both directions."""
+    """Fixed 112 examples: 0–7 days, seven starts, and both directions."""
     prompts, labels = [], []
     for start, day in enumerate(DAYS):
         for direction_index, (direction, sign) in enumerate(
             (("before", -1), ("after", 1))
         ):
-            for count in range(15):
+            for count in range(8):
                 answer = (start + sign * count) % len(DAYS)
                 unit = "day" if count == 1 else "days"
                 prompts.append(f"{count} {unit} {direction} {day} is")
@@ -519,11 +519,13 @@ def single_token_answers(
     return answer_ids
 
 
-def format_prompts(name, prompts, tokenizer):
-    """Chat-format only the tasks explicitly listed in CHAT_INSTRUCTIONS."""
-    instruction = CHAT_INSTRUCTIONS.get(name)
-    if instruction is None:
+def format_prompts(name, prompts, tokenizer, *, chat_template=False):
+    """Leave prompts raw by default; explicitly opt in to chat formatting."""
+    if not chat_template:
         return prompts
+    instruction = CHAT_INSTRUCTIONS.get(
+        name, "Respond with only the requested answer. No explanation or reasoning."
+    )
     return [
         tokenizer.apply_chat_template(
             [
@@ -540,8 +542,10 @@ def format_prompts(name, prompts, tokenizer):
     ]
 
 
-def weekday_answer_texts(tokenizer):
-    """Prefer bare chat replies; fall back to single-token space-prefixed words."""
+def weekday_answer_texts(tokenizer, *, chat_template=False):
+    """Raw completions need a space; chat replies prefer bare weekday names."""
+    if not chat_template:
+        return WEEKDAY_ANSWERS
     for candidates in (tuple(DAYS), WEEKDAY_ANSWERS):
         if all(
             len(tokenizer.encode(text, add_special_tokens=False)) == 1
@@ -1554,11 +1558,17 @@ def main(argv=None):
     parser.add_argument("--label", help="Override the builder's default label.")
     parser.add_argument("--loops", type=int)
     parser.add_argument(
+        "--chat-template",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Wrap selected tasks with the tokenizer's chat template (default: raw prompts).",
+    )
+    parser.add_argument(
         "--hops",
         nargs="+",
         type=int,
         default=[1, 2, 4, 8],
-        help="Required hops for configurable reasoning tasks; 0-9. Zero is a direct-answer control. Weekdays uses fixed offsets 0-14.",
+        help="Required hops for configurable reasoning tasks; 0-9. Zero is a direct-answer control. Weekdays uses fixed offsets 0-7.",
     )
     parser.add_argument(
         "--samples-per-hop",
@@ -1693,6 +1703,7 @@ def main(argv=None):
         },
         "loops": args.loops,
         "capture": args.capture if recurrent_model else "layers",
+        "chat_template": args.chat_template,
         "pca_basis": args.pca_basis,
         "loop_readout": args.loop_readout and args.model in LOOPED_MODELS,
         "layers_path": args.layers_path,
@@ -1702,11 +1713,11 @@ def main(argv=None):
         "max_tokens": args.max_tokens,
     }
     for name, prompts, labels, label, features in jobs:
-        prompts = format_prompts(name, prompts, tokenizer)
-        job_run = dict(run)
-        job_run["prompt_format"] = (
-            "chat_template" if name in CHAT_INSTRUCTIONS else "raw"
+        prompts = format_prompts(
+            name, prompts, tokenizer, chat_template=args.chat_template
         )
+        job_run = dict(run)
+        job_run["prompt_format"] = "chat_template" if args.chat_template else "raw"
         if name in REASONING_TASKS:
             job_run["reasoning"] = {
                 "hops": sorted({row["hops"] for row in labels}),
@@ -1740,7 +1751,9 @@ def main(argv=None):
                 answer_texts=(
                     GRID_TOKENS
                     if name == "grid"
-                    else weekday_answer_texts(tokenizer)
+                    else weekday_answer_texts(
+                        tokenizer, chat_template=args.chat_template
+                    )
                     if name == "weekdays"
                     else None
                 ),
