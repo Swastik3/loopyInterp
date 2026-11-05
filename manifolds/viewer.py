@@ -13,18 +13,8 @@ HERE = Path(__file__).resolve().parent
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
-def write_interactive(payload, path):
-    """Export saved PCA points as a standalone, offline Plotly viewer."""
-    import plotly.graph_objects as go
-
-    points = np.asarray(payload["points"], dtype=float)
-    depths = payload["depth_names"]
-    prompts, labels = payload["prompts"], payload["labels"]
-    if points.shape != (len(depths), len(prompts), 3) or not np.isfinite(points).all():
-        raise ValueError("Expected finite PCA points shaped [depth, prompt, 3].")
-    label = payload["color_label"]
-    if not depths or not prompts or len(labels) != len(prompts):
-        raise ValueError("PCA points, prompts, labels, and depths must align.")
+def color_settings(labels, label):
+    """Return marker values and a shared color scale for one scalar feature."""
     values = np.asarray([row[label] for row in labels])
     categorical = values.dtype.kind not in "iuf" or label == "day_idx"
     categories, indices = np.unique(values, return_inverse=True)
@@ -42,6 +32,50 @@ def write_interactive(payload, path):
                 else escape(str(categories[index]))
                 for index in ticks
             ],
+        )
+    return color.tolist(), {
+        "colorscale": "Turbo",
+        "cmin": float(np.min(color)),
+        "cmax": float(np.max(color)) + (1 if np.ptp(color) == 0 else 0),
+        "colorbar": colorbar,
+    }
+
+
+def write_interactive(payload, path):
+    """Export saved PCA points as a standalone, offline Plotly viewer."""
+    import plotly.graph_objects as go
+
+    points = np.asarray(payload["points"], dtype=float)
+    depths = payload["depth_names"]
+    prompts, labels = payload["prompts"], payload["labels"]
+    if points.shape != (len(depths), len(prompts), 3) or not np.isfinite(points).all():
+        raise ValueError("Expected finite PCA points shaped [depth, prompt, 3].")
+    label = payload["color_label"]
+    if not depths or not prompts or len(labels) != len(prompts):
+        raise ValueError("PCA points, prompts, labels, and depths must align.")
+    features = [
+        key
+        for key in labels[0]
+        if all(
+            key in row and isinstance(row[key], (str, int, float, bool))
+            for row in labels
+        )
+    ]
+    if label not in features:
+        raise ValueError(f"Color feature {label!r} must be a saved scalar label.")
+    color, coloraxis = color_settings(labels, label)
+    color_buttons = []
+    for feature in features:
+        feature_colors, settings = color_settings(labels, feature)
+        color_buttons.append(
+            {
+                "label": feature,
+                "method": "update",
+                "args": [
+                    {"marker.color": [feature_colors] * len(depths)},
+                    {"coloraxis": settings},
+                ],
+            }
         )
     hover = [
         escape(prompt).replace("\n", "<br>")
@@ -120,12 +154,7 @@ def write_interactive(payload, path):
             "uirevision": "shared-pca",
         },
         uirevision="shared-pca",
-        coloraxis={
-            "colorscale": "Turbo",
-            "cmin": float(np.min(color)),
-            "cmax": float(np.max(color)) + (1 if np.ptp(color) == 0 else 0),
-            "colorbar": colorbar,
-        },
+        coloraxis=coloraxis,
         legend={"title": {"text": "Captured depth"}, "x": 1.02},
         margin={"l": 140, "r": 160, "t": 100, "b": 150},
         height=800,
@@ -138,6 +167,13 @@ def write_interactive(payload, path):
             }
         ],
         updatemenus=[
+            {
+                "type": "dropdown",
+                "x": 0.4,
+                "y": -0.18,
+                "active": features.index(label),
+                "buttons": color_buttons,
+            },
             {
                 "type": "buttons",
                 "direction": "left",
@@ -168,7 +204,7 @@ def write_interactive(payload, path):
                         ],
                     },
                 ],
-            }
+            },
         ],
     )
     figure.write_html(

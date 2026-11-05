@@ -16,6 +16,8 @@ import torch
 from tqdm.auto import tqdm
 
 HERE = Path(__file__).resolve().parent
+MODEL_DIRECTORIES = {"ouro": "ouro-2.6b", "huginn": "huginn", "standard": "standard"}
+LOOPED_MODELS = {"ouro", "huginn"}
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
@@ -226,7 +228,169 @@ def build_relation_chain(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
     return build_hop_task("relation_chain", hops, samples_per_hop, seed)
 
 
-REASONING_TASKS = {"pointer_chase", "relation_chain"}
+def build_cyclic(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
+    """Ordered rotations/reflections on the same seven-position ring in every example."""
+    hops = sorted(set(hops))
+    if not hops or min(hops) < 0 or max(hops) > 9:
+        raise ValueError("Hop counts must be between 0 and 9.")
+    if samples_per_hop < 7:
+        raise ValueError("The cyclic task needs at least 7 samples per hop.")
+    rng = np.random.default_rng(seed)
+    prompts, labels = [], []
+    for program_id in range((samples_per_hop + 6) // 7):
+        kinds = rng.choice(["forward", "backward", "reflect"], size=max(hops)).tolist()
+        # Every prefix of length >= 3 includes both directions and reflection.
+        if len(kinds) >= 3:
+            kinds[:3] = rng.permutation(["forward", "backward", "reflect"]).tolist()
+        operations = []
+        for kind in kinds:
+            if kind == "reflect":
+                operations.append(("Reflect.", None))
+            else:
+                steps = int(rng.integers(1, 7))
+                offset = steps if kind == "forward" else -steps
+                operations.append((f"Rotate {kind} {steps} positions.", offset))
+        instructions = (
+            "\n".join(
+                f"{index + 1}. {text}" for index, (text, _) in enumerate(operations)
+            )
+            or "None."
+        )
+        for start in range(min(7, samples_per_hop - program_id * 7)):
+            path = [start]
+            for _, offset in operations:
+                path.append((-path[-1] if offset is None else path[-1] + offset) % 7)
+            for count in hops:
+                prompts.append(
+                    "Positions form a ring: 0, 1, 2, 3, 4, 5, 6, then back to 0.\n"
+                    "Forward adds positions; backward subtracts positions, wrapping around the ring.\n"
+                    "Reflect swaps 1 with 6, 2 with 5, and 3 with 4; 0 stays 0.\n"
+                    "Operations:\n" + instructions + "\n"
+                    f"Start at {start}. Apply only the first {count} operations in order.\n"
+                    "Return only the final position (0-6), with no spaces or explanation.\nAnswer:"
+                )
+                applied = [text for text, _ in operations[:count]]
+                labels.append(
+                    {
+                        "answer": path[count],
+                        "final_state": path[count],
+                        "start": start,
+                        "hops": count,
+                        "program_id": program_id,
+                        "instance": program_id * 7 + start,
+                        "path": path[: count + 1],
+                        "operations": applied,
+                        "backward_rotations": sum(
+                            text.startswith("Rotate backward") for text in applied
+                        ),
+                        "reflections": applied.count("Reflect."),
+                    }
+                )
+    return prompts, labels
+
+
+GRID_TOKENS = (
+    "cat",
+    "dog",
+    "sun",
+    "moon",
+    "star",
+    "sky",
+    "sea",
+    "rain",
+    "snow",
+    "wind",
+    "fire",
+    "water",
+    "rock",
+    "tree",
+    "leaf",
+    "grass",
+    "flower",
+    "bird",
+    "fish",
+    "horse",
+    "pig",
+    "fox",
+    "bear",
+    "lion",
+    "wolf",
+)
+GRID_MOVES = {"UP": (-1, 0), "DOWN": (1, 0), "LEFT": (0, -1), "RIGHT": (0, 1)}
+
+
+def build_grid(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
+    """Navigate shuffled token boards; balance destination cells within each board.
+
+    Boards are paired across hop counts. Starts and programs are sampled separately
+    for each hop count, conditioned on the destination (not paired trajectories).
+    """
+    hops = sorted(set(hops))
+    if not hops or any(h < 0 or h > 9 for h in hops):
+        raise ValueError("Grid hops must be between 0 and 9.")
+    if samples_per_hop < 25 or samples_per_hop % 25:
+        raise ValueError("Grid samples-per-hop must be a positive multiple of 25.")
+    rng = np.random.default_rng(seed)
+    prompts, labels = [], []
+    directions = list(GRID_MOVES)
+    for board_id in range(samples_per_hop // 25):
+        board = rng.permutation(len(GRID_TOKENS)).reshape(5, 5)
+        board_text = "\n".join(" ".join(GRID_TOKENS[i] for i in row) for row in board)
+        for destination in range(25):
+            goal = divmod(destination, 5)
+            for hop_index, count in enumerate(hops):
+                # Rejection sampling preserves legal random walks conditional on
+                # their endpoint. Clamping makes the transition non-bijective.
+                for _ in range(10000):
+                    start = goal if count == 0 else tuple(rng.integers(0, 5, size=2))
+                    moves = rng.choice(directions, size=count).tolist()
+                    path = [tuple(map(int, start))]
+                    boundary_hits = 0
+                    for move in moves:
+                        dr, dc = GRID_MOVES[move]
+                        row, col = path[-1]
+                        next_cell = (max(0, min(4, row + dr)), max(0, min(4, col + dc)))
+                        boundary_hits += next_cell == path[-1]
+                        path.append(next_cell)
+                    if path[-1] == goal:
+                        break
+                else:
+                    raise RuntimeError(
+                        "Could not sample a grid walk; try another seed."
+                    )
+                answer = int(board[goal])
+                prompts.append(
+                    "Navigate this 5 by 5 grid. Rows and columns are numbered 1 to 5.\n"
+                    "UP decreases the row; DOWN increases it. LEFT decreases the column; "
+                    "RIGHT increases it. If a move leaves the grid, stay in the same cell.\n"
+                    + board_text
+                    + f"\nStart: row {start[0] + 1}, column {start[1] + 1}.\n"
+                    + "Moves: "
+                    + (", ".join(moves) if moves else "none")
+                    + "\nReturn only the word in the final cell.\nAnswer:\n"
+                )
+                labels.append(
+                    {
+                        "answer": answer,
+                        "target_token": GRID_TOKENS[answer],
+                        "final_row": goal[0],
+                        "final_col": goal[1],
+                        "start_row": int(start[0]),
+                        "start_col": int(start[1]),
+                        "final_state": destination,
+                        "hops": count,
+                        "board_id": board_id,
+                        "instance": (board_id * 25 + destination) * len(hops)
+                        + hop_index,
+                        "path": path,
+                        "operations": moves,
+                        "boundary_hits": boundary_hits,
+                    }
+                )
+    return prompts, labels
+
+
+REASONING_TASKS = {"pointer_chase", "relation_chain", "cyclic", "grid"}
 
 
 # Add a builder returning (prompts, label dictionaries), then register it here.
@@ -241,25 +405,44 @@ EXPERIMENTS = {
     "formality": (build_formality, "formality"),
     "pointer_chase": (build_pointer_chase, "answer"),
     "relation_chain": (build_relation_chain, "answer"),
+    "cyclic": (build_cyclic, "answer"),
+    "grid": (build_grid, "final_row"),
 }
 
 
-def single_token_answers(tokenizer, prompts, labels):
-    """Check actual prompt boundaries, not just standalone digit tokenization."""
+# Primary colors remain first; additional views reuse the very same projection.
+PLOT_FEATURES = {
+    "colors": ["hue", "lightness", "saturation"],
+    "geography": ["latitude", "longitude", "continent"],
+    "days": ["day_idx", "time_idx"],
+    "date": ["day_of_year", "month", "day"],
+    "years": ["year", "decade", "decade_digit"],
+    "pointer_chase": ["answer", "final_state", "start", "hops"],
+    "relation_chain": ["answer", "final_state", "start", "hops"],
+    "cyclic": ["answer", "start", "hops"],
+    "grid": ["final_row", "final_col", "start_row", "start_col", "hops"],
+}
+
+
+def single_token_answers(
+    tokenizer, prompts, labels, answer_count=10, answer_texts=None
+):
+    """Check actual prompt boundaries, not just standalone answer tokenization."""
+    answer_texts = answer_texts or [str(i) for i in range(answer_count)]
     encoded = [
-        tokenizer.encode(str(digit), add_special_tokens=False) for digit in range(10)
+        tokenizer.encode(text, add_special_tokens=False) for text in answer_texts
     ]
     if any(len(tokens) != 1 for tokens in encoded):
         raise ValueError(
-            "This tokenizer does not encode each answer digit as one token."
+            "This tokenizer does not encode each answer text as one token."
         )
     answer_ids = [tokens[0] for tokens in encoded]
-    if len(set(answer_ids)) != 10:
-        raise ValueError("Answer digits must have distinct token IDs.")
+    if len(set(answer_ids)) != len(encoded):
+        raise ValueError("Answer texts must have distinct token IDs.")
     for index, (prompt, row) in enumerate(zip(prompts, labels)):
         prefix = tokenizer.encode(prompt, add_special_tokens=False)
         completion = tokenizer.encode(
-            prompt + str(row["answer"]), add_special_tokens=False
+            prompt + answer_texts[row["answer"]], add_special_tokens=False
         )
         if completion != prefix + [answer_ids[row["answer"]]]:
             raise ValueError(
@@ -268,13 +451,20 @@ def single_token_answers(tokenizer, prompts, labels):
     return answer_ids
 
 
+def model_directory(args):
+    """Keep checkpoint lookup and saved run metadata in agreement."""
+    return (
+        args.model_dir or HERE.parent / "models" / MODEL_DIRECTORIES[args.model]
+    ).resolve()
+
+
 def load_model(args):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    directory = args.model_dir or HERE.parent / "models" / args.model
+    directory = model_directory(args)
     if not (directory / "config.json").is_file():
         raise FileNotFoundError(
-            f"No checkpoint at {directory}. Run bash manifolds/download_models.sh first, or supply --model-dir."
+            f"No checkpoint at {directory}. Run bash download_models.sh first, or supply --model-dir."
         )
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise ValueError("CUDA is unavailable. Use --device cpu --dtype float32.")
@@ -335,7 +525,13 @@ def forward(model, name, ids, loops):
                 "return_stats": False,
             },
         )
-    return model(
+    # Standard runs capture the backbone only; never construct vocabulary logits.
+    backbone = model.base_model
+    if backbone is model:
+        raise ValueError(
+            "The standard model must expose a separate base_model backbone."
+        )
+    return backbone(
         input_ids=ids,
         use_cache=False,
         output_hidden_states=False,
@@ -423,7 +619,9 @@ def capture_prompt(model, ids, args, blocks, depth_names, answer_ids=None):
     """Observe last-token residuals; always remove hooks, including on failure."""
     states, handles = [], []
     prediction = None
-    readout = getattr(args, "loop_readout", True) and args.model in {"ouro", "huginn"}
+    if args.model not in LOOPED_MODELS:
+        answer_ids = None
+    readout = getattr(args, "loop_readout", True) and args.model in LOOPED_MODELS
     loop_log_probs = []
 
     def observe(module, inputs, output):
@@ -466,8 +664,8 @@ def capture_prompt(model, ids, args, blocks, depth_names, answer_ids=None):
                     prediction.update(
                         {
                             "token_id": int(logits.argmax().item()),
-                            "digit_choice": int(logits[answer_ids].argmax().item()),
-                            "digit_probabilities": logits.softmax(dim=-1)[answer_ids]
+                            "choice": int(logits[answer_ids].argmax().item()),
+                            "answer_probabilities": logits.softmax(dim=-1)[answer_ids]
                             .cpu()
                             .tolist(),
                         }
@@ -538,7 +736,7 @@ def extract(
 
 
 def evaluate_answers(predictions, labels, answer_ids, tokenizer):
-    """Score the actual next token and, separately, the best digit-only choice."""
+    """Score the actual next token and, separately, the best valid-answer choice."""
     if len(predictions) != len(labels):
         raise ValueError("Predictions must align with every labeled prompt.")
     records = []
@@ -549,12 +747,13 @@ def evaluate_answers(predictions, labels, answer_ids, tokenizer):
                 "hops": row["hops"],
                 "target": target,
                 "target_token_id": answer_ids[target],
+                "target_text": tokenizer.decode([answer_ids[target]]),
                 "predicted_token_id": prediction["token_id"],
                 "predicted_text": tokenizer.decode([prediction["token_id"]]),
-                "digit_choice": prediction["digit_choice"],
+                "choice": prediction["choice"],
                 "correct": prediction["token_id"] == answer_ids[target],
-                "digit_choice_correct": prediction["digit_choice"] == target,
-                "target_probability": prediction["digit_probabilities"][target],
+                "choice_correct": prediction["choice"] == target,
+                "target_probability": prediction["answer_probabilities"][target],
             }
         )
     by_hops = []
@@ -564,23 +763,21 @@ def evaluate_answers(predictions, labels, answer_ids, tokenizer):
             "hops": hops,
             "count": len(group),
             "accuracy": float(np.mean([row["correct"] for row in group])),
-            "digit_choice_accuracy": float(
-                np.mean([row["digit_choice_correct"] for row in group])
-            ),
+            "choice_accuracy": float(np.mean([row["choice_correct"] for row in group])),
             "mean_target_probability": float(
                 np.mean([row["target_probability"] for row in group])
             ),
         }
         by_hops.append(summary)
         print(
-            f"{hops} hops: next-token accuracy {summary['accuracy']:.1%}; digit-only {summary['digit_choice_accuracy']:.1%}"
+            f"{hops} hops: next-token accuracy {summary['accuracy']:.1%}; valid-answer {summary['choice_accuracy']:.1%}"
         )
     return {
         "answer_tokens": {
-            str(digit): token_id for digit, token_id in enumerate(answer_ids)
+            tokenizer.decode([token_id]): token_id for token_id in answer_ids
         },
-        "scoring": "Final output logits from the same forward pass; no generated reasoning tokens. Digit-only accuracy restricts the choice to 0-9.",
-        "digit_choice_chance": 0.1,
+        "scoring": "Final output logits from the same forward pass; no generated reasoning tokens. Valid-answer accuracy restricts the choice to the task's valid answer texts.",
+        "choice_chance": 1 / len(answer_ids),
         "by_hops": by_hops,
         "predictions": records,
     }
@@ -634,63 +831,40 @@ def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_na
     }
 
 
-def plot(
-    activations,
-    prompts,
+def render_projection(
+    coordinates,
     sample_labels,
     label,
     depth_names,
     output,
     name,
-    run,
+    run_title,
+    variance_text,
     *,
-    pca_basis="final",
-    evaluation=None,
-    loop_readout=None,
+    mean_label,
+    draw_means=True,
+    animate_depth=True,
 ):
-    """Share one PCA basis, limits, and viewpoint across all saved views."""
+    """Recolor fixed coordinates; guide lines always use the primary feature."""
     import matplotlib
-
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.animation import FuncAnimation, PillowWriter
     from matplotlib.lines import Line2D
-    from sklearn.decomposition import PCA
 
-    pooled = activations.reshape(-1, activations.shape[-1])
-    fit_points = {
-        "pooled": pooled,
-        "first": activations[0],
-        "final": activations[-1],
-    }[pca_basis]
-    if not np.any(fit_points != fit_points[0]):
-        raise ValueError(
-            f"Identical {pca_basis} fitting activations have no PCA structure to plot."
-        )
-    pca = PCA(
-        n_components=min(3, *fit_points.shape), svd_solver="randomized", random_state=42
-    )
-    pca.fit(fit_points)
-    # transform uses the same fitted mean and components at every depth.
-    coordinates = pca.transform(pooled).reshape(*activations.shape[:2], -1)
-    coordinates = np.pad(coordinates, ((0, 0), (0, 0), (0, 3 - coordinates.shape[-1])))
-    variance = np.pad(pca.explained_variance_ratio_, (0, 3 - pca.n_components_))
-    variance_text = f"PCA explained variance ({pca_basis} fit): " + " | ".join(
-        f"PC {index + 1}: {value:.1%}" for index, value in enumerate(variance)
-    )
-    print(variance_text)
-    run_title = (
-        f"{name} | {run['model']} | {run['loops']} pass(es) | "
-        f"{run['dtype']} | seed {run['seed']}"
-    )
     values = np.asarray([row[label] for row in sample_labels])
     # String labels (countries, continents, HEX codes) are categorical.
     categorical = values.dtype.kind not in "iuf"
     labels, indices = np.unique(values, return_inverse=True)
-    groups = [indices == index for index in range(len(labels))]
+    guide_values, guide_indices = np.unique(
+        [row[mean_label] for row in sample_labels], return_inverse=True
+    )
+    groups = [guide_indices == index for index in range(len(guide_values))]
     means = np.stack([coordinates[:, group].mean(axis=1) for group in groups], axis=1)
+    guide_categorical = np.asarray(guide_values).dtype.kind not in "iuf"
     cyclic = label in {"day", "day_idx"}
-    order = list(range(len(labels))) + ([0] if cyclic else [])
+    order = list(range(len(guide_values))) + (
+        [0] if mean_label in {"day", "day_idx"} else []
+    )
     palette = plt.get_cmap("tab10" if cyclic else "tab20" if categorical else "turbo")
     colors = palette(
         np.arange(len(labels)) % 10 if cyclic else np.linspace(0, 1, len(labels))
@@ -736,12 +910,14 @@ def plot(
         axis.view_init(elev=22, azim=-60)
 
     def title(figure):
-        figure.suptitle(f"{run_title}\n{variance_text}", fontsize=11, y=0.99)
+        figure.suptitle(
+            f"{run_title} | color: {label}\n{variance_text}", fontsize=11, y=0.99
+        )
 
     def draw_depth(axis, index):
         points = coordinates[index]
         axis.scatter(*points.T, color=point_colors, s=10, alpha=0.65)
-        if not categorical:
+        if draw_means and not guide_categorical:
             axis.plot(*means[index, order].T, color="0.5", linewidth=1)
         setup(axis)
         axis.set_title(depth_names[index])
@@ -752,10 +928,11 @@ def plot(
     for index, points in enumerate(coordinates):
         axis.scatter(*points.T, color=point_colors, s=7, alpha=0.18)
         depth_color = plt.get_cmap("viridis")(norm(index + 1))
-        if categorical:
-            axis.scatter(*means[index].T, color=depth_color, marker="x", s=20)
-        else:
-            axis.plot(*means[index, order].T, color=depth_color, linewidth=1)
+        if draw_means:
+            if guide_categorical:
+                axis.scatter(*means[index].T, color=depth_color, marker="x", s=20)
+            else:
+                axis.plot(*means[index, order].T, color=depth_color, linewidth=1)
     setup(axis)
     depth_kind = (
         "Layer"
@@ -766,18 +943,19 @@ def plot(
     )
     axis.set_title(f"{label}: all {depth_kind.lower()}s")
     title(figure)
-    figure.colorbar(
-        plt.cm.ScalarMappable(norm=norm, cmap="viridis"),
-        ax=axis,
-        label=depth_kind,
-        shrink=0.6,
-        pad=0.1,
-        ticks=np.unique(
-            np.linspace(1, len(depth_names), min(6, len(depth_names)))
-            .round()
-            .astype(int)
-        ),
-    )
+    if draw_means:
+        figure.colorbar(
+            plt.cm.ScalarMappable(norm=norm, cmap="viridis"),
+            ax=axis,
+            label=depth_kind,
+            shrink=0.6,
+            pad=0.1,
+            ticks=np.unique(
+                np.linspace(1, len(depth_names), min(6, len(depth_names)))
+                .round()
+                .astype(int)
+            ),
+        )
     figure.legend(
         handles=handles,
         title=label,
@@ -809,6 +987,9 @@ def plot(
     figure.savefig(output / f"sep_{name}.png", dpi=140)
     plt.close(figure)
 
+    if not animate_depth:
+        return
+
     # Animate one depth at a time without writing intermediate frames to disk.
     figure = plt.figure(figsize=(9, 7))
     axis = figure.add_subplot(projection="3d")
@@ -833,12 +1014,79 @@ def plot(
     animation.save(output / f"depth_{name}.gif", writer=PillowWriter(fps=2), dpi=100)
     plt.close(figure)
 
+
+def plot(
+    activations,
+    prompts,
+    sample_labels,
+    label,
+    depth_names,
+    output,
+    name,
+    run,
+    *,
+    pca_basis="final",
+    plot_features=None,
+    evaluation=None,
+    loop_readout=None,
+):
+    """Share one PCA basis, limits, and viewpoint across all saved views."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from sklearn.decomposition import PCA
+
+    pooled = activations.reshape(-1, activations.shape[-1])
+    fit_points = {
+        "pooled": pooled,
+        "first": activations[0],
+        "final": activations[-1],
+    }[pca_basis]
+    if not np.any(fit_points != fit_points[0]):
+        raise ValueError(
+            f"Identical {pca_basis} fitting activations have no PCA structure to plot."
+        )
+    pca = PCA(
+        n_components=min(3, *fit_points.shape), svd_solver="randomized", random_state=42
+    )
+    pca.fit(fit_points)
+    # transform uses the same fitted mean and components at every depth.
+    coordinates = pca.transform(pooled).reshape(*activations.shape[:2], -1)
+    coordinates = np.pad(coordinates, ((0, 0), (0, 0), (0, 3 - coordinates.shape[-1])))
+    variance = np.pad(pca.explained_variance_ratio_, (0, 3 - pca.n_components_))
+    variance_text = f"PCA explained variance ({pca_basis} fit): " + " | ".join(
+        f"PC {index + 1}: {value:.1%}" for index, value in enumerate(variance)
+    )
+    print(variance_text)
+    run_title = (
+        f"{name} | {run['model']} | {run['loops']} pass(es) | "
+        f"{run['dtype']} | seed {run['seed']}"
+    )
+    features = plot_features or [label]
+    for feature in features:
+        stem = name if feature == label else f"{name}_{feature}"
+        render_projection(
+            coordinates,
+            sample_labels,
+            feature,
+            depth_names,
+            output,
+            stem,
+            run_title,
+            variance_text,
+            mean_label=label,
+            draw_means=name != "grid",
+            animate_depth=feature == label,
+        )
+
     # Sample i is the same prompt and label dictionary at every depth.
     payload = {
         "schema_version": 1,
         "manifold": name,
         "run": run,
         "color_label": label,
+        "plot_features": features,
         "depth_names": depth_names,
         "prompts": prompts,
         "labels": sample_labels,
@@ -881,11 +1129,16 @@ def plot(
         )
         axis.plot(
             hops,
-            [row["digit_choice_accuracy"] for row in summaries],
+            [row["choice_accuracy"] for row in summaries],
             "o--",
-            label="Digit-only choice",
+            label="Valid-answer choice",
         )
-        axis.axhline(0.1, color="0.5", linestyle=":", label="Uniform random digit")
+        axis.axhline(
+            evaluation["choice_chance"],
+            color="0.5",
+            linestyle=":",
+            label="Uniform random valid answer",
+        )
         axis.set(
             xlabel="Required hops",
             ylabel="Accuracy",
@@ -950,14 +1203,19 @@ def main(argv=None):
         "--samples-per-hop",
         type=int,
         default=100,
-        help="Reasoning examples per hop count; positive multiple of 20.",
+        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic: at least 7, preferably a multiple of 7.",
+    )
+    parser.add_argument(
+        "--plot-features",
+        nargs="+",
+        help="Additional saved scalar labels to color; defaults to the experiment's main features.",
     )
     parser.add_argument("--capture", choices=("loops", "blocks"), default="loops")
     parser.add_argument(
         "--loop-readout",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Use each looped model's native final readout at every loop (default). Disable with --no-loop-readout.",
+        help="Use each looped model's native final readout at every loop (default). Disable with --no-loop-readout. Standard models always produce manifolds only.",
     )
     parser.add_argument(
         "--pca-basis",
@@ -981,6 +1239,8 @@ def main(argv=None):
         help="Output parent within manifolds/; model subfolder added.",
     )
     args = parser.parse_args(argv)
+    recurrent_model = args.model in LOOPED_MODELS
+    args.loop_readout = args.loop_readout and recurrent_model
     args.loops = (
         args.loops
         if args.loops is not None
@@ -999,8 +1259,8 @@ def main(argv=None):
         )
     if not args.hops or min(args.hops) < 0 or max(args.hops) > 9:
         parser.error("Hop counts must be between 0 and 9.")
-    if args.samples_per_hop < 20 or args.samples_per_hop % 20:
-        parser.error("--samples-per-hop must be a positive multiple of 20.")
+    if args.samples_per_hop < 1:
+        parser.error("--samples-per-hop must be positive.")
     root = ((args.output or HERE / "results") / args.model).resolve()
     if not root.is_relative_to(HERE):
         parser.error("All outputs must stay within the manifolds directory.")
@@ -1020,9 +1280,9 @@ def main(argv=None):
                 ("pca", "json"),
             )
         ]
-        if name in REASONING_TASKS:
+        if recurrent_model and name in REASONING_TASKS:
             paths.append(root / f"accuracy_{name}.png")
-        if args.loop_readout and args.model in {"ouro", "huginn"}:
+        if args.loop_readout and args.model in LOOPED_MODELS:
             paths.append(root / f"readout_{name}.png")
         if any(path.exists() for path in paths):
             parser.error(
@@ -1030,11 +1290,13 @@ def main(argv=None):
             )
         print(f"Preparing {name} prompts...", flush=True)
         builder = EXPERIMENTS[name][0]
-        prompts, labels = (
-            builder(args.hops, args.samples_per_hop, args.seed)
-            if name in REASONING_TASKS
-            else builder()
-        )
+        if name in REASONING_TASKS:
+            try:
+                prompts, labels = builder(args.hops, args.samples_per_hop, args.seed)
+            except ValueError as error:
+                parser.error(f"{name}: {error}")
+        else:
+            prompts, labels = builder()
         label = args.label or EXPERIMENTS[name][1]
         if (
             not prompts
@@ -1042,7 +1304,29 @@ def main(argv=None):
             or any(label not in row for row in labels)
         ):
             parser.error(f"Invalid prompts or missing label {label!r} for {name}.")
-        jobs.append((name, prompts, labels, label))
+        features = list(
+            dict.fromkeys(
+                [
+                    label,
+                    *(args.plot_features or PLOT_FEATURES.get(name, [])),
+                ]
+            )
+        )
+        for feature in features:
+            if not all(
+                feature in row
+                and isinstance(row[feature], (str, int, float, bool, np.number))
+                for row in labels
+            ):
+                parser.error(f"{name}: {feature!r} must be a saved scalar label.")
+            if feature != label and any(
+                (root / f"{prefix}_{name}_{feature}.png").exists()
+                for prefix in ("all", "sep")
+            ):
+                parser.error(
+                    f"Feature outputs for {name}/{feature} already exist in {root}."
+                )
+        jobs.append((name, prompts, labels, label, features))
     torch.manual_seed(args.seed)
     model, tokenizer = load_model(args)
     if args.model == "ouro" and args.loops > model.config.total_ut_steps:
@@ -1050,31 +1334,55 @@ def main(argv=None):
     blocks, depth_names = depth_layout(model, args)
     run = {
         "model": args.model,
-        "model_dir": str((args.model_dir or HERE / "models" / args.model).resolve()),
+        "model_dir": str(model_directory(args)),
+        "architecture": {
+            "model_type": model.config.model_type,
+            "num_hidden_layers": getattr(
+                model.config,
+                "num_hidden_layers",
+                getattr(model.config, "n_layers", None),
+            ),
+            "hidden_size": getattr(
+                model.config, "hidden_size", getattr(model.config, "n_embd", None)
+            ),
+        },
         "loops": args.loops,
-        "capture": args.capture,
+        "capture": args.capture if recurrent_model else "layers",
         "pca_basis": args.pca_basis,
-        "loop_readout": args.loop_readout and args.model in {"ouro", "huginn"},
+        "loop_readout": args.loop_readout and args.model in LOOPED_MODELS,
         "layers_path": args.layers_path,
         "device": args.device,
         "dtype": args.dtype,
         "seed": args.seed,
         "max_tokens": args.max_tokens,
     }
-    if any(name in REASONING_TASKS for name in names):
-        run["reasoning"] = {
-            "hops": sorted(set(args.hops)),
-            "samples_per_hop": args.samples_per_hop,
-            "seed": args.seed,
-            "state_count": 20,
-            "answer_rule": "final_state % 10",
-            "model_seed_rule": "seed + instance",
-        }
-    for name, prompts, labels, label in jobs:
+    for name, prompts, labels, label, features in jobs:
+        job_run = dict(run)
+        if name in REASONING_TASKS:
+            job_run["reasoning"] = {
+                "hops": sorted(set(args.hops)),
+                "samples_per_hop": args.samples_per_hop,
+                "seed": args.seed,
+                "state_count": 25 if name == "grid" else 7 if name == "cyclic" else 20,
+                "answer_rule": (
+                    "word at final cell"
+                    if name == "grid"
+                    else "final_state"
+                    if name == "cyclic"
+                    else "final_state % 10"
+                ),
+                "model_seed_rule": "seed + instance",
+            }
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
         answer_ids = (
-            single_token_answers(tokenizer, prompts, labels)
-            if name in REASONING_TASKS
+            single_token_answers(
+                tokenizer,
+                prompts,
+                labels,
+                answer_count=7 if name == "cyclic" else 10,
+                answer_texts=GRID_TOKENS if name == "grid" else None,
+            )
+            if recurrent_model and name in REASONING_TASKS
             else None
         )
         activations, predictions = extract(
@@ -1086,7 +1394,7 @@ def main(argv=None):
             depth_names,
             answer_ids,
             instance_ids=[row["instance"] for row in labels]
-            if answer_ids is not None
+            if name in REASONING_TASKS
             else None,
         )
         evaluation = (
@@ -1094,8 +1402,12 @@ def main(argv=None):
             if answer_ids is not None
             else None
         )
-        readout = summarize_loop_readouts(
-            predictions, labels, answer_ids, tokenizer, args.model
+        readout = (
+            summarize_loop_readouts(
+                predictions, labels, answer_ids, tokenizer, args.model
+            )
+            if args.loop_readout
+            else None
         )
         root.mkdir(parents=True, exist_ok=True)
         plot(
@@ -1106,8 +1418,9 @@ def main(argv=None):
             depth_names,
             root,
             name,
-            run,
+            job_run,
             pca_basis=args.pca_basis,
+            plot_features=features,
             evaluation=evaluation,
             loop_readout=readout,
         )

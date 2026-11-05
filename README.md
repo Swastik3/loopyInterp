@@ -17,3 +17,26 @@
 **Transport maps: derive the loop-j vector from the loop-i vector.** 
 
 - Instead of extracting a separate vector per loop, learn a single linear map Tij that carries directions between loops, and test whether one map works for *all* concepts. If it does, the loop changes the coordinate system in a concept-independent way, which is a strong structural claim. Precedent: Jacobian-lens transports exist for reading content, not for constructing steering vectors
+
+## Default checkpoints
+
+```bash
+bash download_models.sh                         # repository's models/ directory
+bash download_models.sh /scratch/$USER/models   # optional destination directory
+```
+
+The script downloads `ByteDance/Ouro-2.6B` into `ouro-2.6b/`,
+`tomg-group-umd/huginn-0125` into `huginn/`, and `Qwen/Qwen3-8B-Base` into
+`standard/` below the destination. Existing Ouro-1.4B files are preserved.
+Custom locations and older checkpoints remain accessible with `--model-dir`.
+
+```bash
+python manifolds/manifold.py --model ouro --manifold grid
+python manifolds/manifold.py --model standard --manifold days
+```
+
+Ouro defaults to four loops (48 × 4 = 192 block applications); Huginn defaults
+to 32 loops. Standard models run one pass and produce only manifold PNGs, a
+depth GIF, and PCA JSON. Accuracy and native loop-readout diagnostics are limited
+to Ouro and Huginn. Qwen3-8B-Base is a practical size baseline, not an exact depth
+or FLOP match.

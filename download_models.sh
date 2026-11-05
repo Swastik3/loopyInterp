@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-hf download ByteDance/Ouro-1.4B --local-dir models/ouro
-hf download tomg-group-umd/huginn-0125 --local-dir models/huginn
+# Usage: bash download_models.sh [destination_directory]
+# Relative destinations are resolved from your current working directory.
+if (( $# > 1 )); then
+    echo "Usage: bash download_models.sh [destination_directory]" >&2
+    exit 2
+fi
+
+models_dir="${1:-$(dirname -- "${BASH_SOURCE[0]}")/models}"
+
+hf download ByteDance/Ouro-2.6B --local-dir "$models_dir/ouro-2.6b"
+hf download tomg-group-umd/huginn-0125 --local-dir "$models_dir/huginn"
+hf download Qwen/Qwen3-8B-Base --local-dir "$models_dir/standard"

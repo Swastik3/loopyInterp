@@ -13,10 +13,42 @@ From the repository root, in an activated Python 3.10–3.12 environment:
 
 ```bash
 python -m pip install -r manifolds/requirements.txt
-bash manifolds/download_models.sh
+bash download_models.sh
 python manifolds/manifold.py --model ouro --manifold all
 python manifolds/manifold.py --model huginn --manifold days
 ```
+
+The defaults are Ouro-2.6B (`models/ouro-2.6b/`), Huginn
+(`models/huginn/`), and Qwen3-8B-Base (`models/standard/`). Existing Ouro-1.4B
+files in `models/ouro/` are preserved. To use those older weights explicitly,
+pass `--model ouro --model-dir models/ouro`.
+
+Choose another download destination with an optional directory argument:
+
+```bash
+bash download_models.sh /scratch/$USER/models
+python manifolds/manifold.py --model ouro --model-dir /scratch/$USER/models/ouro-2.6b --manifold grid
+python manifolds/manifold.py --model standard --model-dir /scratch/$USER/models/standard --manifold days
+```
+
+Relative download destinations use the calling shell's current directory;
+quote paths containing spaces. With no argument, downloads go under the
+repository's `models/` regardless of the calling directory.
+
+Standard models always run the backbone without the vocabulary head and save
+only manifold PNGs, the depth GIF, and PCA JSON. No answer-token validation,
+accuracy scores, token probabilities, KL diagnostics, or diagnostic JSON sections
+are produced, even with `--loop-readout`. All saved scalar feature colorings and
+the manually invoked viewer remain available. The diagnostics described below
+apply only to Ouro and Huginn.
+
+Ouro-2.6B has 48 shared blocks: at the default four loops, `--capture loops`
+records four states per prompt and `--capture blocks` records 192. Layer counts
+are discovered from the loaded model; older Ouro checkpoints remain supported.
+Qwen3-8B-Base is a practical size baseline, not an exact depth or FLOP match.
+Run metadata records the checkpoint directory, model type, layer count, and
+hidden size. Result folders remain grouped as `ouro/`, `huginn/`, and `standard/`;
+use a fresh `--output` when comparing Ouro versions to preserve earlier results.
 
 Omitting `--manifold` runs all registered experiments. Select several to load the
 model once:
@@ -40,17 +72,19 @@ python manifolds/manifold.py --model huginn --manifold days age temperature
 
 Geography prompts contain coordinates and end with “are in the country of”,
 exactly as in the reference. The descriptive tasks measure geometry. The
-reasoning tasks below also measure final-answer accuracy. Neither assumes
+reasoning tasks below also measure final-answer accuracy for Ouro and Huginn. Neither assumes
 that a manifold exists.
 
 ## Multi-hop reasoning
 
-Two tasks require a single digit as the target next token:
+Three tasks require a single digit as the target next token:
 
 - `pointer_chase`: a shuffled table defines `next(0)` through `next(19)`.
   Starting from a state, follow `next` the requested number of times.
 - `relation_chain`: shuffled tables define `red` and `blue`. Starting from a
   state, apply the requested prefix of a displayed operation sequence.
+- `cyclic`: rotate forward, rotate backward, and reflect on a fixed ring of
+  seven positions. Return the final position, 0–6.
 
 For example, if `next(2) = 5` and `next(5) = 8`, starting at 2 and taking two
 hops gives target `8`. A final state of 18 also gives target `8`: the response
@@ -68,8 +102,9 @@ python manifolds/manifold.py --model huginn --manifold pointer_chase --hops 0 1 
 ```
 
 Defaults are hops `1 2 4 8`, 100 examples per hop, and seed 42. Hop counts may
-range from 0 through 9; zero is a direct-answer control. `--samples-per-hop`
-must be a positive multiple of 20. Every graph uses all 20 starting states,
+range from 0 through 9; zero is a direct-answer control. For `pointer_chase`
+and `relation_chain`, `--samples-per-hop` must be a positive multiple of 20.
+Every lookup graph uses all 20 starting states,
 so each hop condition has exactly balanced target digits. Each relation is a
 random 20-cycle, avoiding the short wrap-around of a ten-state cycle at eight hops.
 Random permutation tables prevent answer-frequency shortcuts; their rows are shuffled. Graphs,
@@ -87,11 +122,13 @@ example, without generated chain-of-thought, answer tokens in the input, or
 teacher forcing. Evaluation reads the model's actual final output logits;
 captured recurrent states are not treated as output logits or decoded by probes.
 
-Each reasoning task also saves `accuracy_<task>.png`. It distinguishes strict
+For Ouro and Huginn, each reasoning task also saves `accuracy_<task>.png`. It distinguishes strict
 **unrestricted next-token accuracy** from **digit-only choice accuracy**, which
-selects the highest-logit token among 0–9. The latter isolates reasoning from
+selects the highest-logit token among the task's valid digits (0–9 for lookup
+tasks, 0–6 for `cyclic`). The latter isolates reasoning from
 answer-format mistakes; it is not unrestricted generation accuracy. Uniform
-random digit choice scores 10%. Scores, probabilities, answer-token IDs, and
+random valid-answer choice scores 10% for lookup tasks and 1/7 (about 14.3%)
+for `cyclic`. Scores, probabilities, answer-token IDs, and
 per-example predictions are saved in the existing PCA JSON under `evaluation`.
 They align with the prompt order. No additional activation files are written.
 
@@ -108,6 +145,45 @@ Comparisons across pretrained models also reflect differences in size and
 training, not just recurrence. Accuracy is currently measured only at the
 final output of each run. Native per-loop probability diagnostics are described below.
 
+### Cyclic reasoning
+
+The ring order is always `0 → 1 → 2 → 3 → 4 → 5 → 6 → 0`, across all examples:
+
+- Rotate forward `k`: `(x + k) % 7`.
+- Rotate backward `k`: `(x - k) % 7`.
+- Reflect: `(-x) % 7`, swapping 1↔6, 2↔5, and 3↔4 while keeping 0 fixed.
+
+Rotation sizes are 1–6. Every generated program of at least three operations
+starts with a shuffled mixture containing a forward rotation, a backward
+rotation, and a reflection. Order matters because rotations and reflections
+do not generally commute. The model can still discover algebraic shortcuts;
+the task does not enforce one reasoning operation per recurrent loop.
+
+For example, start at 2, rotate forward 3, reflect, then rotate backward 2:
+`2 → 5 → 2 → 0`. The single-token target is `0`. Prompts describe the rules
+and list the full operation sequence; the question requests only its first
+`hops` operations. Intermediate solutions are stored only as JSON labels.
+
+```bash
+python manifolds/manifold.py --model huginn --manifold cyclic --hops 0 1 2 4 8 --samples-per-hop 28
+```
+
+Use a multiple of seven examples per hop for exact answer balance. At least
+seven are required. The default 100 is also supported; its per-answer counts
+differ by at most one within each hop condition. All seven starting positions
+share each program, except the final partial group when the count is not a
+multiple of seven. Program, start, and random initialization are matched across
+hop conditions as in the lookup tasks. Keep seed, hop list, and sample count
+fixed when comparing loop budgets.
+
+Outputs include `all_cyclic.png`, `sep_cyclic.png`, `depth_cyclic.gif`,
+`accuracy_cyclic.png`, `readout_cyclic.png` for looped models, and `pca_cyclic.json`
+inside the model results folder. JSON labels include `start`, `answer`,
+`final_state`, `hops`, `program_id`, `instance`, `backward_rotations`,
+`reflections`, `path`, and applied `operations`. The same native readout and
+full-vocabulary KL diagnostics apply. A shared cyclic task structure does not
+guarantee circular model activations; that is what the manifold analysis tests.
+
 ## Native loop readouts
 
 Ouro and Huginn runs now read out every completed loop by default:
@@ -117,7 +193,7 @@ Ouro and Huginn runs now read out every completed loop by default:
 - **Huginn:** its own `predict_from_latents` method, which applies normalization,
   the full attention-based coda, another normalization, and `lm_head`.
 
-See the upstream [Ouro implementation](https://huggingface.co/ByteDance/Ouro-1.4B/blob/main/modeling_ouro.py)
+See the upstream [Ouro implementation](https://huggingface.co/ByteDance/Ouro-2.6B/blob/main/modeling_ouro.py)
 and [Huginn implementation](https://huggingface.co/tomg-group-umd/huginn-0125/blob/main/raven_modeling_minimal.py).
 These use trained model components, with no fitted lens or probe.
 
@@ -279,7 +355,7 @@ python manifolds/manifold.py --model ouro --capture blocks --manifold age
 python manifolds/manifold.py --model standard --model-dir /path/to/checkpoint --manifold days
 ```
 
-The downloader saves checkpoints under `manifolds/models/`. Use `--model-dir`
+The downloader defaults to the repository's `models/` directory. Use `--model-dir`
 to reuse checkpoints elsewhere. Model inference uses local checkpoints;
 Ouro/Huginn load their custom model code.
 
@@ -301,3 +377,56 @@ python manifolds/manifold.py --model huginn --manifold days --output manifolds/r
 ```
 
 This writes to `manifolds/results_repeat/huginn/`.
+
+
+### Grid navigation and feature colorings
+
+```bash
+python manifolds/manifold.py --model huginn --manifold grid --hops 0 1 2 4 8 --samples-per-hop 100
+python manifolds/viewer.py manifolds/results/huginn/pca_grid.json
+```
+
+`grid` displays a shuffled 5×5 board containing 25 distinct words, a starting
+cell, and UP/DOWN/LEFT/RIGHT moves. A move beyond an edge leaves the position
+unchanged. The model must immediately output the final cell's word; no reasoning
+tokens are generated. All candidate words must be distinct single tokens under
+the selected tokenizer, including at the actual answer boundary; this is checked
+before inference. The vocabulary was checked with the Ouro and Huginn tokenizers.
+Zero hops is a direct lookup control. Valid-answer choice accuracy has a 4%
+chance baseline for Ouro/Huginn diagnostics; unrestricted next-token accuracy is also reported for those models.
+
+Use a positive multiple of 25 examples per hop. Each board contributes one
+example per destination, so destination cells and target words are exactly
+balanced. Board layouts are shared across hop counts; starts and walks are
+sampled separately for each hop count, conditioned on the destination. They are
+not matched trajectories. The seed reproduces the dataset across models and
+loop budgets. Use 25 examples per hop for a single-board pilot, then multiple
+boards to check whether structure survives different word placements.
+
+All files stay in `manifolds/results/<model>/`. The row-colored primary views are
+`all_grid.png` and `sep_grid.png`. Extra views include
+`all_grid_final_col.png`, `sep_grid_final_col.png`, and corresponding start-row,
+start-column, and hop-count pairs. They share exactly the same PCA coordinates,
+axis limits, and camera. Grid plots omit mean-connecting lines because a grid
+has two spatial dimensions. Saved coordinate labels use zero-based rows/columns;
+prompts use one-based numbering. One primary depth GIF and one JSON are saved;
+raw hidden states are never written to disk.
+
+Tasks with multiple features automatically get separate color views (for example,
+weekday/time, date/month/day, latitude/longitude, and cyclic answer/start/hops).
+Use `--plot-features` to override the additional saved scalar features, for example:
+
+```bash
+python manifolds/manifold.py --model ouro --manifold cyclic --plot-features start hops
+```
+
+The primary feature is always included. PCA is fitted once using `--pca-basis`
+(default `final`), then every feature simply recolors those points. Existing
+non-grid guide lines continue to group by the primary feature across views.
+The manual viewer has a color dropdown for every saved scalar label (lists such
+as paths are excluded). Changing color preserves coordinates, the depth view,
+and the camera. HTML is created only when running `viewer.py` explicitly.
+
+New evaluation JSON uses generic `choice`, `choice_accuracy`, and
+`choice_chance` keys for both word and digit tasks, replacing the older
+`digit_choice*` names. `answer_tokens` maps actual answer text to token IDs.
