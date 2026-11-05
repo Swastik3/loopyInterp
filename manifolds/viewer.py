@@ -227,7 +227,7 @@ def main(argv=None):
     parser.add_argument(
         "--output",
         type=Path,
-        help="Output parent within manifolds/; model subfolder added. Default: beside each JSON.",
+        help="Output parent within manifolds/; model/task subfolders added. Default: beside each JSON.",
     )
     args = parser.parse_args(argv)
     for source in args.json_files:
@@ -235,7 +235,11 @@ def main(argv=None):
             payload = json.load(file)
         if args.label:
             payload["color_label"] = args.label
-        parent = args.output / payload["run"]["model"] if args.output else source.parent
+        parent = (
+            args.output / payload["run"]["model"] / payload["manifold"]
+            if args.output
+            else source.parent
+        )
         destination = (
             parent / f"view_{source.stem.removeprefix('pca_')}.html"
         ).resolve()

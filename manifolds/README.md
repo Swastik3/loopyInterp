@@ -180,7 +180,7 @@ fixed when comparing loop budgets.
 
 Outputs include `all_cyclic.png`, `sep_cyclic.png`, `depth_cyclic.gif`,
 `accuracy_cyclic.png`, `readout_cyclic.png` for looped models, and `pca_cyclic.json`
-inside the model results folder. JSON labels include `start`, `answer`,
+inside the model's `cyclic/` task folder. JSON labels include `start`, `answer`,
 `final_state`, `hops`, `program_id`, `instance`, `backward_rotations`,
 `reflections`, `path`, and applied `operations`. The same native readout and
 full-vocabulary KL diagnostics apply. A shared cyclic task structure does not
@@ -207,9 +207,17 @@ standard models save manifold outputs only. Rotations commute, so this easier
 variant can be solved by summing signed offsets modulo seven; it does not
 establish that the model executes the operations sequentially.
 
-Existing cyclic output files are preserved. Use a fresh `--output` to compare
-the revised prompts with earlier runs. Chat formatting and thinking prefills
-are unchanged by this task update.
+Only `cyclic2` wraps prompts with the selected tokenizer's chat template:
+a system message requesting exactly one digit (0–6), then the task as the user
+message, followed by the assistant generation header. No `<think>` prefill or
+thinking-mode flag is added. Every other task keeps its raw prompt unchanged.
+The saved `prompts` are the actual strings sent to the model; `run.prompt_format`
+records `chat_template` or `raw`. Answer-token boundaries are checked after
+formatting for Ouro/Huginn. A tokenizer must provide a chat template to run
+`cyclic2`.
+
+Rerunning a task replaces its result folder, including old plots, JSON, GIF,
+and manually created HTML. Use a different `--output` to retain earlier runs.
 
 ## Native loop readouts
 
@@ -255,8 +263,8 @@ python manifolds/manifold.py --model huginn --manifold date --no-loop-readout
 
 With `--capture blocks`, the readout still occurs only after each complete
 loop, not after every internal block. Standard models keep final-answer scoring
-but do not receive these loop-specific diagnostics. Existing plots are protected;
-choose another `--output` when rerunning an experiment.
+but do not receive these loop-specific diagnostics. Rerunning replaces the selected task's result folder;
+choose another `--output` to retain an earlier run.
 
 This is a halt-and-read diagnostic: early-loop states are interpreted through
 the trained final readout path. Distribution changes need not improve accuracy,
@@ -288,14 +296,16 @@ there is no model training, probe fitting, or train/test experiment split.
 
 ```text
 manifolds/results/huginn/
-  all_days.png         # Every depth overlaid
-  sep_days.png         # Every depth in its own panel
-  depth_days.gif       # One depth per frame, advancing in capture order
-  pca_days.json        # PCA points, prompts, labels, and run metadata
-  all_colors.png
-  sep_colors.png
-  depth_colors.gif
-  pca_colors.json
+  days/
+    all_days.png       # Every depth overlaid
+    sep_days.png       # Every depth in its own panel
+    depth_days.gif     # One depth per frame
+    pca_days.json      # PCA points, actual prompts, labels, and run metadata
+  colors/
+    all_colors.png
+    sep_colors.png
+    depth_colors.gif
+    pca_colors.json
 ```
 
 Each point is one prompt's last-token activation in a shared three-dimensional
@@ -360,12 +370,12 @@ The interactive view displays individual points without the static plots' mean l
 Create viewers from existing JSON files without loading a model or fitting PCA:
 
 ```bash
-python manifolds/viewer.py manifolds/results/huginn/pca_date.json
-python manifolds/viewer.py manifolds/results/huginn/pca_days.json manifolds/results/huginn/pca_age.json
+python manifolds/viewer.py manifolds/results/huginn/date/pca_date.json
+python manifolds/viewer.py manifolds/results/huginn/days/pca_days.json manifolds/results/huginn/age/pca_age.json
 ```
 
 The HTML is written beside each JSON by default. `--output` selects another
-parent directory, with model subfolders added as usual. `--label month` can
+parent directory, with model and task subfolders added as usual. `--label month` can
 recolor an existing date JSON using its saved month labels. Existing HTML is
 protected, so choose a different `--output` when regenerating a viewer.
 
@@ -386,31 +396,33 @@ The downloader defaults to the repository's `models/` directory. Use `--model-di
 to reuse checkpoints elsewhere. Model inference uses local checkpoints;
 Ouro/Huginn load their custom model code.
 
-Results are grouped by model (`results/ouro/`, `results/huginn/`, or
-`results/standard/`), with flat PNG, GIF, and JSON files inside each model folder.
-Manually generated HTML viewers also live in these model folders.
-No per-experiment subdirectories are created. Raw activations stay in CPU RAM and are released after each experiment
+Results are grouped by model, then task, for example
+`manifolds/results/ouro/cyclic2/` and `manifolds/results/standard/age/`.
+Each task folder contains its PNG, GIF, and JSON files; manual HTML viewers are
+written beside the JSON by default. Raw activations stay in CPU RAM and are released after each experiment
 is saved. Memory scales with
 `depths × prompts × hidden size × 4` bytes, plus PCA working memory; the larger
 reference datasets can require several GB. Inference processes one prompt at
 a time without KV caching. Progress uses `tqdm.auto`.
 
-All output paths must stay within `manifolds/`. Existing results are protected;
-models use separate folders automatically. Use another output parent for a
-repeated run; the model subfolder is also added below that parent:
+All output paths must stay within `manifolds/`. On a rerun, only the selected
+task folder is cleared, after successful inference and immediately before saving.
+Other task/model folders and older flat-layout files are untouched. Linked task
+directories are rejected. Use another output parent to preserve a previous run;
+model and task subfolders are added below that parent:
 
 ```bash
 python manifolds/manifold.py --model huginn --manifold days --output manifolds/results_repeat
 ```
 
-This writes to `manifolds/results_repeat/huginn/`.
+This writes to `manifolds/results_repeat/huginn/days/`.
 
 
 ### Grid navigation and feature colorings
 
 ```bash
 python manifolds/manifold.py --model huginn --manifold grid --hops 0 1 2 4 8 --samples-per-hop 100
-python manifolds/viewer.py manifolds/results/huginn/pca_grid.json
+python manifolds/viewer.py manifolds/results/huginn/grid/pca_grid.json
 ```
 
 `grid` displays a shuffled 5×5 board containing 25 distinct words, a starting
@@ -430,7 +442,7 @@ not matched trajectories. The seed reproduces the dataset across models and
 loop budgets. Use 25 examples per hop for a single-board pilot, then multiple
 boards to check whether structure survives different word placements.
 
-All files stay in `manifolds/results/<model>/`. The row-colored primary views are
+All grid files stay in `manifolds/results/<model>/grid/`. The row-colored primary views are
 `all_grid.png` and `sep_grid.png`. Extra views include
 `all_grid_final_col.png`, `sep_grid_final_col.png`, and corresponding start-row,
 start-column, and hop-count pairs. They share exactly the same PCA coordinates,

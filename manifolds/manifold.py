@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import colorsys
 import json
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -472,6 +473,56 @@ def single_token_answers(
                 f"Example {index} does not have a one-token answer at its prompt boundary."
             )
     return answer_ids
+
+
+def format_prompts(name, prompts, tokenizer):
+    """Only cyclic2 uses the tokenizer's chat format; all other tasks stay raw."""
+    if name != "cyclic2":
+        return prompts
+    return [
+        tokenizer.apply_chat_template(
+            [
+                {
+                    "role": "system",
+                    "content": "Return exactly one digit, 0-6. No explanation or reasoning.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        for prompt in prompts
+    ]
+
+
+def task_output_directory(root, name):
+    """Validate the exact task directory before any recursive replacement."""
+    root = root.resolve()
+    directory = root / name
+    if (
+        name not in EXPERIMENTS
+        or root == HERE.resolve()
+        or not root.is_relative_to(HERE.resolve())
+        or directory.parent != root
+    ):
+        raise ValueError(
+            "Task outputs must be under the model's results directory within manifolds/."
+        )
+    if directory.is_symlink() or directory.resolve() != directory:
+        raise ValueError(f"Refusing to replace a linked task directory: {directory}")
+    if directory.exists() and not directory.is_dir():
+        raise ValueError(f"Task output path is not a directory: {directory}")
+    return directory
+
+
+def reset_task_directory(root, name):
+    """Replace only this task's results, after inference has succeeded."""
+    directory = task_output_directory(root, name)
+    if directory.exists():
+        print(f"Replacing task results: {directory}", flush=True)
+        shutil.rmtree(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
 
 
 def model_directory(args):
@@ -1259,7 +1310,7 @@ def main(argv=None):
     parser.add_argument(
         "--output",
         type=Path,
-        help="Output parent within manifolds/; model subfolder added.",
+        help="Output parent within manifolds/; model/task subfolders added. Existing task results are replaced.",
     )
     args = parser.parse_args(argv)
     recurrent_model = args.model in LOOPED_MODELS
@@ -1294,23 +1345,10 @@ def main(argv=None):
     )
     jobs = []
     for name in names:
-        paths = [
-            root / f"{prefix}_{name}.{extension}"
-            for prefix, extension in (
-                ("all", "png"),
-                ("sep", "png"),
-                ("depth", "gif"),
-                ("pca", "json"),
-            )
-        ]
-        if recurrent_model and name in REASONING_TASKS:
-            paths.append(root / f"accuracy_{name}.png")
-        if args.loop_readout and args.model in LOOPED_MODELS:
-            paths.append(root / f"readout_{name}.png")
-        if any(path.exists() for path in paths):
-            parser.error(
-                f"Outputs for {name} already exist in {root}; choose a fresh --output under manifolds/."
-            )
+        try:
+            task_output_directory(root, name)
+        except ValueError as error:
+            parser.error(str(error))
         print(f"Preparing {name} prompts...", flush=True)
         builder = EXPERIMENTS[name][0]
         if name in REASONING_TASKS:
@@ -1342,13 +1380,6 @@ def main(argv=None):
                 for row in labels
             ):
                 parser.error(f"{name}: {feature!r} must be a saved scalar label.")
-            if feature != label and any(
-                (root / f"{prefix}_{name}_{feature}.png").exists()
-                for prefix in ("all", "sep")
-            ):
-                parser.error(
-                    f"Feature outputs for {name}/{feature} already exist in {root}."
-                )
         jobs.append((name, prompts, labels, label, features))
     torch.manual_seed(args.seed)
     model, tokenizer = load_model(args)
@@ -1380,7 +1411,9 @@ def main(argv=None):
         "max_tokens": args.max_tokens,
     }
     for name, prompts, labels, label, features in jobs:
+        prompts = format_prompts(name, prompts, tokenizer)
         job_run = dict(run)
+        job_run["prompt_format"] = "chat_template" if name == "cyclic2" else "raw"
         if name in REASONING_TASKS:
             job_run["reasoning"] = {
                 "hops": sorted(set(args.hops)),
@@ -1436,14 +1469,14 @@ def main(argv=None):
             if args.loop_readout
             else None
         )
-        root.mkdir(parents=True, exist_ok=True)
+        output = reset_task_directory(root, name)
         plot(
             activations,
             prompts,
             labels,
             label,
             depth_names,
-            root,
+            output,
             name,
             job_run,
             pca_basis=args.pca_basis,
@@ -1452,7 +1485,7 @@ def main(argv=None):
             loop_readout=readout,
         )
         del activations
-        print(f"Saved plots, GIF, and PCA coordinates to {root}")
+        print(f"Saved plots, GIF, and PCA coordinates to {output}")
 
 
 if __name__ == "__main__":
