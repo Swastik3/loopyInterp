@@ -27,6 +27,7 @@ DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sun
 WEEKDAY_ANSWERS = tuple(f" {day}" for day in DAYS)
 CHAT_INSTRUCTIONS = {
     "cyclic2": "Return exactly one digit, 0-6. No explanation or reasoning.",
+    "mod7": "Return exactly one digit, 0-6. No explanation or reasoning.",
     "weekdays": "Return only the weekday name. No explanation or reasoning.",
 }
 
@@ -270,6 +271,55 @@ def build_relation_chain(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
     return build_hop_task("relation_chain", hops, samples_per_hop, seed)
 
 
+def build_mod7(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
+    """Paired addition/subtraction expressions with balanced modulo-seven targets."""
+    hops = sorted(set(hops))
+    if not hops or min(hops) < 0 or max(hops) > 9:
+        raise ValueError("Hop counts must be between 0 and 9.")
+    if samples_per_hop < 7:
+        raise ValueError("The mod7 task needs at least 7 samples per hop.")
+    rng = np.random.default_rng(seed)
+    prompts, labels = [], []
+    for program_id in range((samples_per_hop + 6) // 7):
+        operators = rng.choice(["+", "-"], size=max(hops)).tolist()
+        if len(operators) >= 2:
+            operators[:2] = rng.permutation(["+", "-"]).tolist()
+        operands = rng.integers(1, 7, size=max(hops)).tolist()
+        operations = [
+            f"{operator}{operand}" for operator, operand in zip(operators, operands)
+        ]
+        for start in range(min(7, samples_per_hop - program_id * 7)):
+            raw_path = [start]
+            for operator, operand in zip(operators, operands):
+                raw_path.append(
+                    raw_path[-1] + (operand if operator == "+" else -operand)
+                )
+            for count in hops:
+                applied = operations[:count]
+                expression = str(start) + "".join(applied)
+                answer = raw_path[count] % 7
+                prompts.append(f"({expression}) mod 7 = ")
+                labels.append(
+                    {
+                        "answer": answer,
+                        "final_state": answer,
+                        "start": start,
+                        "hops": count,
+                        "program_id": program_id,
+                        "instance": program_id * 7 + start,
+                        "operations": applied,
+                        "operators": operators[:count],
+                        "operands": operands[:count],
+                        "raw_result": raw_path[count],
+                        "raw_path": raw_path[: count + 1],
+                        "path": [value % 7 for value in raw_path[: count + 1]],
+                        "additions": operators[:count].count("+"),
+                        "subtractions": operators[:count].count("-"),
+                    }
+                )
+    return prompts, labels
+
+
 def build_cyclic_task(hops, samples_per_hop, seed, *, include_reflection):
     """Show exactly the executed operations on a fixed seven-position ring."""
     hops = sorted(set(hops))
@@ -453,7 +503,7 @@ def build_grid(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
 
 
 CYCLIC_TASKS = {"cyclic", "cyclic2"}
-SEVEN_STATE_TASKS = CYCLIC_TASKS | {"weekdays"}
+SEVEN_STATE_TASKS = CYCLIC_TASKS | {"weekdays", "mod7"}
 REASONING_TASKS = {"pointer_chase", "relation_chain", "grid", *SEVEN_STATE_TASKS}
 
 
@@ -472,6 +522,7 @@ EXPERIMENTS = {
     "relation_chain": (build_relation_chain, "answer"),
     "cyclic": (build_cyclic, "answer"),
     "cyclic2": (build_cyclic2, "answer"),
+    "mod7": (build_mod7, "answer"),
     "grid": (build_grid, "final_row"),
 }
 
@@ -488,6 +539,7 @@ PLOT_FEATURES = {
     "relation_chain": ["answer", "final_state", "start", "hops"],
     "cyclic": ["answer", "start", "hops"],
     "cyclic2": ["answer", "start", "hops"],
+    "mod7": ["answer", "start", "hops", "raw_result"],
     "grid": ["final_row", "final_col", "start_row", "start_col", "hops"],
 }
 
@@ -517,6 +569,22 @@ def single_token_answers(
                 f"Example {index} does not have a one-token answer at its prompt boundary."
             )
     return answer_ids
+
+
+def mod7_answer_tokens(tokenizer, prompts, labels, *, chat_template=False):
+    """Keep the answer separator at a canonical single-token boundary."""
+    if chat_template:
+        return prompts, single_token_answers(tokenizer, prompts, labels, answer_count=7)
+    try:
+        # Ouro keeps the final space separate from its following digit.
+        return prompts, single_token_answers(tokenizer, prompts, labels, answer_count=7)
+    except ValueError:
+        # Huginn merges space+digit: let that space belong to the answer token.
+        prompts = [prompt.rstrip(" ") for prompt in prompts]
+        answers = tuple(f" {digit}" for digit in range(7))
+        return prompts, single_token_answers(
+            tokenizer, prompts, labels, answer_texts=answers
+        )
 
 
 def format_prompts(name, prompts, tokenizer, *, chat_template=False):
@@ -1574,7 +1642,7 @@ def main(argv=None):
         "--samples-per-hop",
         type=int,
         default=100,
-        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic tasks: at least 7, preferably a multiple of 7. Weekdays uses a fixed dataset and ignores these sampling options.",
+        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic/mod7 tasks: at least 7, preferably a multiple of 7. Weekdays uses a fixed dataset and ignores these sampling options.",
     )
     parser.add_argument(
         "--plot-features",
@@ -1735,6 +1803,8 @@ def main(argv=None):
                     if name == "grid"
                     else "weekday at (start_day_idx + offset) % 7"
                     if name == "weekdays"
+                    else "(start + signed operands) % 7"
+                    if name == "mod7"
                     else "final_state"
                     if name in SEVEN_STATE_TASKS
                     else "final_state % 10"
@@ -1742,25 +1812,30 @@ def main(argv=None):
                 "model_seed_rule": "seed + instance",
             }
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
-        answer_ids = (
-            single_token_answers(
-                tokenizer,
-                prompts,
-                labels,
-                answer_count=7 if name in SEVEN_STATE_TASKS else 10,
-                answer_texts=(
-                    GRID_TOKENS
-                    if name == "grid"
-                    else weekday_answer_texts(
-                        tokenizer, chat_template=args.chat_template
-                    )
-                    if name == "weekdays"
-                    else None
-                ),
+        if recurrent_model and name == "mod7":
+            prompts, answer_ids = mod7_answer_tokens(
+                tokenizer, prompts, labels, chat_template=args.chat_template
             )
-            if recurrent_model and name in REASONING_TASKS
-            else None
-        )
+        else:
+            answer_ids = (
+                single_token_answers(
+                    tokenizer,
+                    prompts,
+                    labels,
+                    answer_count=7 if name in SEVEN_STATE_TASKS else 10,
+                    answer_texts=(
+                        GRID_TOKENS
+                        if name == "grid"
+                        else weekday_answer_texts(
+                            tokenizer, chat_template=args.chat_template
+                        )
+                        if name == "weekdays"
+                        else None
+                    ),
+                )
+                if recurrent_model and name in REASONING_TASKS
+                else None
+            )
         activations, predictions = extract(
             model,
             tokenizer,

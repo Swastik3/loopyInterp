@@ -77,7 +77,7 @@ that a manifold exists.
 
 ## Multi-hop reasoning
 
-Four tasks require a single digit as the target next token:
+Five tasks require a single digit as the target next token:
 
 - `pointer_chase`: a shuffled table defines `next(0)` through `next(19)`.
   Starting from a state, follow `next` the requested number of times.
@@ -86,6 +86,7 @@ Four tasks require a single digit as the target next token:
 - `cyclic`: rotate forward, rotate backward, and reflect on a fixed ring of
   seven positions. Return the final position, 0–6.
 - `cyclic2`: the same ring with forward and backward rotations only, without reflection.
+- `mod7`: evaluate an addition/subtraction expression modulo seven; one operator per hop.
 
 For example, if `next(2) = 5` and `next(5) = 8`, starting at 2 and taking two
 hops gives target `8`. A final state of 18 also gives target `8`: the response
@@ -126,10 +127,10 @@ captured recurrent states are not treated as output logits or decoded by probes.
 For Ouro and Huginn, each reasoning task also saves `accuracy_<task>.png`. It distinguishes strict
 **unrestricted next-token accuracy** from **digit-only choice accuracy**, which
 selects the highest-logit token among the task's valid digits (0–9 for lookup
-tasks, 0–6 for `cyclic` and `cyclic2`). The latter isolates reasoning from
+tasks, 0–6 for `cyclic`, `cyclic2`, and `mod7`). The latter isolates reasoning from
 answer-format mistakes; it is not unrestricted generation accuracy. Uniform
 random valid-answer choice scores 10% for lookup tasks and 1/7 (about 14.3%)
-for both cyclic tasks. Scores, probabilities, answer-token IDs, and
+for the cyclic and modular tasks. Scores, probabilities, answer-token IDs, and
 per-example predictions are saved in the existing PCA JSON under `evaluation`.
 They align with the prompt order. No additional activation files are written.
 
@@ -221,6 +222,48 @@ A tokenizer needs a chat template only when the option is enabled.
 
 Rerunning a task replaces its result folder, including old plots, JSON, GIF,
 and manually created HTML. Use a different `--output` to retain earlier runs.
+
+### Modular arithmetic: mod7
+
+`mod7` generates expressions such as `(5+5) mod 7 = ` (target `3`) and
+`(5+5-2) mod 7 = ` (target `1`). Parentheses make modulo seven apply to the
+whole expression, and negative totals use residues 0–6. Only `+` and `-` are
+used. Starting values are 0–6; subsequent operands are 1–6.
+
+`--hops` selects the number of addition/subtraction operators shown, not the
+number of operands. A zero-hop control looks like `(5) mod 7 = `. Each prompt
+shows exactly its requested operators, without an unused suffix or an extra
+instruction to select a prefix. Multi-operation programs start with one add
+and one subtract in shuffled order.
+
+```bash
+python manifolds/manifold.py --model ouro --manifold mod7 --hops 0 1 2 4 8
+python manifolds/manifold.py --model standard --manifold mod7 --hops 0 1 2 4 8
+# Optional chat formatting (off by default):
+python manifolds/manifold.py --model ouro --manifold mod7 --hops 0 1 2 4 8 --chat-template
+```
+
+The existing seed and samples-per-hop options apply. At least seven examples
+per hop are required. A multiple of seven gives exactly balanced residues;
+the default 100 is supported with counts differing by at most one. Underlying
+operator/operand sequences and starting values are paired across hop counts.
+For example, the same program can yield `(5)`, `(5+5)`, and `(5+5-2)`.
+
+Ouro/Huginn score seven valid answer tokens and retain native loop probability,
+KL, and reciprocal-rank diagnostics, grouped by hop count. Raw prompts normally
+end in a space. Where a tokenizer merges space+digit (Huginn), that separator
+is moved from the prompt into the single answer token; Ouro retains the prompt
+space. Chat formatting uses bare digit replies. Actual prompt strings and answer
+token strings/IDs are saved, and all boundaries are checked before inference.
+Standard models remain manifold-only and do not validate or score answer tokens.
+
+Default feature views cover final residue, starting value, hops, and unreduced
+`raw_result`, including PCA, MDS, and PCA centroids. JSON labels retain applied
+operators/operands and both unreduced and modulo-seven intermediate paths.
+Files go in `manifolds/results/<model>/mod7/`, following existing replacement
+and manual viewer behavior. Since addition/subtraction commute when expressed
+as signed operands, this task can also be solved by summing offsets; it does
+not establish one reasoning step per loop.
 
 ### Weekday offsets
 
