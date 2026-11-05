@@ -12,4 +12,4 @@ models_dir="${1:-$(dirname -- "${BASH_SOURCE[0]}")/models}"
 
 hf download ByteDance/Ouro-2.6B --local-dir "$models_dir/ouro-2.6b"
 hf download tomg-group-umd/huginn-0125 --local-dir "$models_dir/huginn"
-hf download Qwen/Qwen3-8B-Base --local-dir "$models_dir/standard"
+hf download Qwen/Qwen3-4B-Base --local-dir "$models_dir/qwen3-4b-base"

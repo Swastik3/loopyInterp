@@ -19,7 +19,7 @@ python manifolds/manifold.py --model huginn --manifold days
 ```
 
 The defaults are Ouro-2.6B (`models/ouro-2.6b/`), Huginn
-(`models/huginn/`), and Qwen3-8B-Base (`models/standard/`). Existing Ouro-1.4B
+(`models/huginn/`), and Qwen3-4B-Base (`models/qwen3-4b-base/`). Existing Ouro-1.4B
 files in `models/ouro/` are preserved. To use those older weights explicitly,
 pass `--model ouro --model-dir models/ouro`.
 
@@ -28,7 +28,7 @@ Choose another download destination with an optional directory argument:
 ```bash
 bash download_models.sh /scratch/$USER/models
 python manifolds/manifold.py --model ouro --model-dir /scratch/$USER/models/ouro-2.6b --manifold grid
-python manifolds/manifold.py --model standard --model-dir /scratch/$USER/models/standard --manifold days
+python manifolds/manifold.py --model standard --model-dir /scratch/$USER/models/qwen3-4b-base --manifold days
 ```
 
 Relative download destinations use the calling shell's current directory;
@@ -45,7 +45,7 @@ apply only to Ouro and Huginn.
 Ouro-2.6B has 48 shared blocks: at the default four loops, `--capture loops`
 records four states per prompt and `--capture blocks` records 192. Layer counts
 are discovered from the loaded model; older Ouro checkpoints remain supported.
-Qwen3-8B-Base is a practical size baseline, not an exact depth or FLOP match.
+Qwen3-4B-Base is a memory-constrained baseline; parameters, depth, and FLOPs are not matched to Ouro.
 Run metadata records the checkpoint directory, model type, layer count, and
 hidden size. Result folders remain grouped as `ouro/`, `huginn/`, and `standard/`;
 use a fresh `--output` when comparing Ouro versions to preserve earlier results.
@@ -602,3 +602,23 @@ and the camera. HTML is created only when running `viewer.py` explicitly.
 New evaluation JSON uses generic `choice`, `choice_accuracy`, and
 `choice_chance` keys for both word and digit tasks, replacing the older
 `digit_choice*` names. `answer_tokens` maps actual answer text to token IDs.
+
+
+## Standard baseline on a 16 GB GPU
+
+The default standard checkpoint is Qwen3-4B-Base. Its approximately
+4B parameters need about 8 GB (7.5 GiB) for BF16/FP16 weights, leaving room for
+the project's single-prompt, cache-free inference. This is a memory estimate,
+not a measured GPU peak. Use the existing BF16 default on supported GPUs, or
+`--dtype float16` when BF16 is unavailable. FP32 weights alone are about 16 GB.
+
+The checkpoint lives in `models/qwen3-4b-base/`; old Qwen3-8B-Base weights in
+`models/standard/` are preserved and never selected by the new default. Existing
+`--model-dir` arguments must point to the new folder to use 4B. Result folders
+remain `manifolds/results/standard/<task>/`, and standard models still produce
+manifold plots and coordinates only.
+
+```bash
+hf download Qwen/Qwen3-4B-Base --local-dir models/qwen3-4b-base
+python manifolds/manifold.py --model standard --manifold weekdays
+```

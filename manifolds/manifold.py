@@ -17,7 +17,11 @@ import torch
 from tqdm.auto import tqdm
 
 HERE = Path(__file__).resolve().parent
-MODEL_DIRECTORIES = {"ouro": "ouro-2.6b", "huginn": "huginn", "standard": "standard"}
+MODEL_DIRECTORIES = {
+    "ouro": "ouro-2.6b",
+    "huginn": "huginn",
+    "standard": "qwen3-4b-base",
+}
 LOOPED_MODELS = {"ouro", "huginn"}
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 WEEKDAY_ANSWERS = tuple(f" {day}" for day in DAYS)
