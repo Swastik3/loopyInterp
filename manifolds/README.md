@@ -561,6 +561,44 @@ before and after at each offset. The probability, KL, and reciprocal-rank
 curves aggregate all 896 weekday prompts. Mod7 accuracy shows paired bars
 for each operation count.
 
+## Evolution analysis
+
+Add `--evolution` to analyze the activations in RAM during a manifold run.
+
+```bash
+python manifolds/manifold.py --model ouro --manifold weekdays mod7 --evolution
+```
+
+Analysis uses completed loops, including when capturing every recurrent block,
+or every layer for a standard model. It saves `evolution_<task>.json` and plots
+in the task's result folder. The raw activations stay in RAM.
+
+- **Evolution.** The overview shows linear CKA, centroid shifts, pairwise
+  distance drift, PCA participation ratio, and TwoNN intrinsic dimension.
+  Pairwise analyses use the same deterministic sample of up to 1,024 prompts
+  at every depth. CKA uses up to 256 of those prompts. TwoNN includes a
+  fixed 80% subsample check and a per-template range on weekdays.
+- **Alignment.** Compare identity, translation, orthogonal (including
+  reflection), similarity (orthogonal plus uniform scaling), and ridge affine
+  maps on held-out prompt groups. The shared-map panel fits one map on the
+  other transitions before scoring each held-out transition. Both panels use a
+  shared PCA basis of up to 24 components fit on training prompts across
+  sampled depths. The coverage panel reports how much held-out variance that
+  basis retains at each depth.
+- **Ring shape.** For seven-state tasks and reference `days`, report the first
+  harmonic fit, axis ratio, radius, within-class spread, and residual
+  participation ratio. Periodic splines show curvature at unit RMS radius.
+  Shape metrics use original-space centroids. The spline preview uses the
+  regular three-component PCA view.
+- **Tightness.** Report held-out distance to the closest of 224 points on the
+  fitted spline and distance to the assigned class centroid. Divide each
+  distance by the training ring's RMS radius. The plot shows medians and 90th
+  percentiles, and the JSON includes per-prompt distances. Weekdays hold out
+  one wording template per fold, and generated reasoning tasks keep whole
+  programs together. Weekday plots compare start and answer rings and include
+  an answer ring for offsets 1–6. Mod7 and cyclic tasks compare start and answer
+  rings.
+
 ## Interactive browser view
 
 `manifold.py` saves PNG, GIF, and JSON only. Run `viewer.py` manually to create
@@ -711,3 +749,21 @@ manifold plots and coordinates only.
 hf download Qwen/Qwen3-4B-Base --local-dir models/qwen3-4b-base
 python manifolds/manifold.py --model standard --manifold weekdays
 ```
+
+### Larger standard models across GPUs
+
+Request at least two GPUs on the same node. In the active Python environment,
+install Accelerate once, then use `--device-map auto` to distribute one copy of
+the checkpoint across the visible GPUs. For example, with Qwen3-8B-Base
+already downloaded to `/scratch0/$USER/models/standard`:
+
+```bash
+python -m pip install "accelerate==1.10.1"
+python manifolds/manifold.py --model standard --manifold weekdays \
+    --model-dir "/scratch0/$USER/models/standard" --device cuda --device-map auto
+```
+
+Use `--dtype float16` if either GPU lacks native BF16. The loader leaves
+1 GiB free per GPU for inference tensors and requires the weights to fit on
+the GPUs. It records the resulting layer placement in the run JSON. Standard
+runs capture the backbone activations and save manifold artifacts.

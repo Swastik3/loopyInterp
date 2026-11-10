@@ -767,6 +767,7 @@ def model_directory(args):
 
 def load_model(args):
     from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers.utils import is_accelerate_available
 
     directory = model_directory(args)
     if not (directory / "config.json").is_file():
@@ -776,17 +777,38 @@ def load_model(args):
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise ValueError("CUDA is unavailable. Use --device cpu --dtype float32.")
     dtype = getattr(torch, args.dtype)
-    if (
-        args.device.startswith("cuda")
-        and dtype == torch.bfloat16
-        and not torch.cuda.is_bf16_supported()
-    ):
-        raise ValueError("This GPU does not support bfloat16; select --dtype float16.")
+    shard = args.device_map == "auto"
+    if shard and torch.cuda.device_count() < 2:
+        raise ValueError(
+            "--device-map auto needs at least two visible CUDA GPUs on this node."
+        )
+    if shard and not is_accelerate_available():
+        raise RuntimeError(
+            'Install Accelerate with: python -m pip install "accelerate==1.10.1"'
+        )
+    if args.device.startswith("cuda") and dtype == torch.bfloat16:
+        devices = range(torch.cuda.device_count()) if shard else (args.device,)
+        for device in devices:
+            with torch.cuda.device(device):
+                if not torch.cuda.is_bf16_supported(including_emulation=not shard):
+                    raise ValueError(
+                        f"CUDA device {torch.cuda.current_device()} does not support "
+                        "the requested bfloat16 mode. Select --dtype float16."
+                    )
     options = (
         {"attn_implementation": "eager" if args.model == "ouro" else "sdpa"}
         if args.model != "standard"
         else {}
     )
+    if shard:
+        # Reserve space for inference tensors on every visible GPU.
+        max_memory = {
+            index: max(0, torch.cuda.mem_get_info(index)[0] - 2**30)
+            for index in range(torch.cuda.device_count())
+        }
+        options.update(
+            device_map="auto", max_memory=max_memory, offload_state_dict=False
+        )
     tokenizer = AutoTokenizer.from_pretrained(
         directory, local_files_only=True, trust_remote_code=False
     )
@@ -803,7 +825,17 @@ def load_model(args):
         raise ValueError(f"Expected {expected}, found {model.config.model_type}.")
     if args.model == "standard" and model.config.model_type in {"ouro", "huginn_raven"}:
         raise ValueError("Choose the recurrent model name instead of standard.")
-    return model.to(args.device).eval(), tokenizer
+    if shard:
+        placements = {str(device) for device in model.hf_device_map.values()}
+        if placements & {"cpu", "disk"}:
+            raise ValueError(
+                "The checkpoint does not fit in the available GPU memory with "
+                "1 GiB reserved per GPU. Use more GPU memory or a smaller checkpoint."
+            )
+        print(f"Model placement: {', '.join(sorted(placements))} (CUDA device indices)")
+    else:
+        model.to(args.device)
+    return model.eval(), tokenizer
 
 
 def forward(model, name, ids, loops):
@@ -1035,7 +1067,11 @@ def extract(
     )
     activations = None
     predictions = []
-    device = next(model.parameters()).device
+    device = (
+        model.get_input_embeddings().weight.device
+        if getattr(model, "hf_device_map", None)
+        else next(model.parameters()).device
+    )
     for index, prompt in enumerate(
         tqdm(prompts, desc="Capturing", unit="prompt", dynamic_ncols=True)
     ):
@@ -1605,6 +1641,7 @@ def plot(
     plot_features=None,
     evaluation=None,
     loop_readout=None,
+    evolution_depths=None,
 ):
     """Save shared PCA and bounded joint MDS views plus optional diagnostics."""
     import matplotlib
@@ -1627,6 +1664,26 @@ def plot(
         n_components=min(3, *fit_points.shape), svd_solver="randomized", random_state=42
     )
     pca.fit(fit_points)
+    if evolution_depths is not None:
+        if __package__:
+            from .analysis import save_evolution
+        else:
+            from analysis import save_evolution
+
+        def project_curve(points):
+            return np.pad(pca.transform(points), ((0, 0), (0, 3 - pca.n_components_)))
+
+        print("Analyzing evolution across captured depths...", flush=True)
+        save_evolution(
+            activations,
+            sample_labels,
+            depth_names,
+            evolution_depths,
+            output,
+            name,
+            project_curve,
+            seed=run["seed"],
+        )
     # transform uses the same fitted mean and components at every depth.
     coordinates = pca.transform(pooled).reshape(*activations.shape[:2], -1)
     coordinates = np.pad(coordinates, ((0, 0), (0, 0), (0, 3 - coordinates.shape[-1])))
@@ -1931,6 +1988,11 @@ def main(argv=None):
     )
     parser.add_argument("--capture", choices=("loops", "blocks"), default="loops")
     parser.add_argument(
+        "--evolution",
+        action="store_true",
+        help="Analyze activation geometry across completed loops or standard layers.",
+    )
+    parser.add_argument(
         "--loop-readout",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1949,6 +2011,11 @@ def main(argv=None):
     parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
     )
+    parser.add_argument(
+        "--device-map",
+        choices=("auto",),
+        help="Split a standard checkpoint across the CUDA GPUs visible on this node.",
+    )
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"))
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--seed", type=int, default=42)
@@ -1959,6 +2026,8 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     recurrent_model = args.model in LOOPED_MODELS
+    if args.device_map and (recurrent_model or args.device != "cuda"):
+        parser.error("--device-map auto requires --model standard and --device cuda.")
     args.loop_readout = args.loop_readout and recurrent_model
     args.loops = (
         args.loops
@@ -2035,6 +2104,10 @@ def main(argv=None):
     if args.model == "ouro" and args.loops > model.config.total_ut_steps:
         print("Warning: Ouro was trained at fewer loops; this is an extrapolation.")
     blocks, depth_names = depth_layout(model, args)
+    evolution_depths = None
+    if args.evolution:
+        stride = len(blocks) if recurrent_model and args.capture == "blocks" else 1
+        evolution_depths = slice(stride - 1, None, stride)
     run = {
         "model": args.model,
         "model_dir": str(model_directory(args)),
@@ -2060,6 +2133,8 @@ def main(argv=None):
         "seed": args.seed,
         "max_tokens": args.max_tokens,
     }
+    if args.device_map:
+        run["device_map"] = model.hf_device_map
     for name, prompts, labels, label, features in jobs:
         prompts = format_prompts(
             name, prompts, tokenizer, chat_template=args.chat_template
@@ -2157,6 +2232,7 @@ def main(argv=None):
             plot_features=features,
             evaluation=evaluation,
             loop_readout=readout,
+            evolution_depths=evolution_depths,
         )
         del activations
         print(f"Saved plots, GIF, and PCA coordinates to {output}")
