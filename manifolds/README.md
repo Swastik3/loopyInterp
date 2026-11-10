@@ -599,6 +599,29 @@ in the task's result folder. The raw activations stay in RAM.
   an answer ring for offsets 1–6. Mod7 and cyclic tasks compare start and answer
   rings.
 
+### Compare with Qwen at matched depths
+
+Run each model with the same raw task prompts, seed, and `--match-blocks` value.
+This flag includes the native evolution analysis and adds checkpoints at every
+fourth executed transformer block. The default Qwen3-4B-Base has 36 layers.
+
+```bash
+python manifolds/manifold.py --model standard --manifold weekdays --match-blocks 36
+python manifolds/manifold.py --model ouro --manifold weekdays --match-blocks 36
+python manifolds/manifold.py --model huginn --manifold weekdays --match-blocks 36
+python manifolds/analysis.py compare \
+  manifolds/results/standard/weekdays/evolution_weekdays.json \
+  manifolds/results/ouro/weekdays/evolution_weekdays.json \
+  manifolds/results/huginn/weekdays/evolution_weekdays.json
+```
+
+Use one or both recurrent runs. The comparison writes three plots under
+`manifolds/results/comparisons/<task>/`: geometry by relative depth, geometry
+by executed blocks, and drift and alignment over the same four-block intervals.
+Huginn's executed depth includes its prelude and stops at the recurrent core.
+Block count is a proxy for compute. Native CKA plots remain within each model.
+Mod7 retains tokenizer-specific trailing-space handling, recorded in the JSON.
+
 ## Interactive browser view
 
 `manifold.py` saves PNG, GIF, and JSON only. Run `viewer.py` manually to create

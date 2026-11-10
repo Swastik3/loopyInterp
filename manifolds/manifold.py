@@ -878,7 +878,7 @@ def forward(model, name, ids, loops):
     )
 
 
-def depth_layout(model, args):
+def depth_layout(model, args, *, all_blocks=False):
     """Return observed blocks and one label per captured execution."""
     if args.model == "ouro":
         blocks = list(model.model.layers)
@@ -903,13 +903,50 @@ def depth_layout(model, args):
         raise ValueError("Expected a nonempty list of distinct transformer blocks.")
     if args.model == "standard":
         return blocks, [f"Layer {index + 1}" for index in range(len(blocks))]
-    if args.capture == "loops":
+    if args.capture == "loops" and not all_blocks:
         return [blocks[-1]], [f"Loop {loop + 1}" for loop in range(args.loops)]
     return blocks, [
         f"Loop {loop + 1}, block {index + 1}"
         for loop in range(args.loops)
         for index in range(len(blocks))
     ]
+
+
+def matched_capture_layout(model, args):
+    """Select the union of normal PCA depths and the four-block grid."""
+    blocks, names = depth_layout(model, args, all_blocks=True)
+    prelude = list(model.transformer.prelude) if args.model == "huginn" else []
+    names = [f"Prelude block {i + 1}" for i in range(len(prelude))] + names
+    if args.match_blocks > len(names):
+        raise ValueError(
+            f"--match-blocks {args.match_blocks} exceeds the {len(names)} "
+            f"available executed blocks for {args.model}."
+        )
+    if args.model in LOOPED_MODELS and args.capture == "loops":
+        native = range(len(prelude) + len(blocks) - 1, len(names), len(blocks))
+    else:
+        native = range(len(prelude), len(names))
+    matched = range(3, args.match_blocks, 4)
+    selected = sorted(set(native) | set(matched))
+    positions = {index: position for position, index in enumerate(selected)}
+    return (
+        blocks,
+        names,
+        prelude,
+        set(selected),
+        (
+            [positions[index] for index in native],
+            [positions[index] for index in matched],
+        ),
+    )
+
+
+def select_depths(activations, indices):
+    """Use a view whenever the requested depths have constant spacing."""
+    step = indices[1] - indices[0] if len(indices) > 1 else 1
+    if indices == list(range(indices[0], indices[-1] + 1, step)):
+        return activations[indices[0] : indices[-1] + 1 : step]
+    return activations[indices]
 
 
 def native_loop_logits(model, name, residual):
@@ -970,7 +1007,17 @@ def loop_distribution_summary(log_probs, answer_ids):
     }
 
 
-def capture_prompt(model, ids, args, blocks, depth_names, answer_ids=None):
+def capture_prompt(
+    model,
+    ids,
+    args,
+    blocks,
+    depth_names,
+    answer_ids=None,
+    *,
+    capture_indices=None,
+    prelude=(),
+):
     """Observe last-token residuals; always remove hooks, including on failure."""
     states, handles = [], []
     prediction = None
@@ -978,13 +1025,25 @@ def capture_prompt(model, ids, args, blocks, depth_names, answer_ids=None):
         answer_ids = None
     readout = getattr(args, "loop_readout", True) and args.model in LOOPED_MODELS
     loop_log_probs = []
+    executed = 0
 
     def observe(module, inputs, output):
-        if (
-            len(states) >= len(depth_names)
-            or module is not blocks[len(states) % len(blocks)]
-        ):
+        nonlocal executed
+        index = executed
+        executed += 1
+        expected = (
+            prelude[index]
+            if index < len(prelude)
+            else blocks[(index - len(prelude)) % len(blocks)]
+        )
+        if index >= len(depth_names) or module is not expected:
             raise RuntimeError("Unexpected block execution order or depth count.")
+        save_state = capture_indices is None or index in capture_indices
+        save_readout = (
+            readout and module is blocks[-1] and len(loop_log_probs) < args.loops - 1
+        )
+        if not save_state and not save_readout:
+            return
         residual = output[0] if isinstance(output, tuple) else output
         if (
             not isinstance(residual, torch.Tensor)
@@ -992,12 +1051,13 @@ def capture_prompt(model, ids, args, blocks, depth_names, answer_ids=None):
             or residual.shape[0] != 1
         ):
             raise ValueError("Expected a [1, tokens, hidden] block output.")
-        states.append(
-            residual[0, -1].detach().to(device="cpu", dtype=torch.float32).clone()
-        )
+        if save_state:
+            states.append(
+                residual[0, -1].detach().to(device="cpu", dtype=torch.float32).clone()
+            )
         # With block capture enabled, read out only the last block of each loop.
         # The last loop uses the actual final output below, avoiding a second coda.
-        if readout and module is blocks[-1] and len(loop_log_probs) < args.loops - 1:
+        if save_readout:
             device_ids = [residual.device.index] if residual.is_cuda else []
             with torch.inference_mode(), torch.random.fork_rng(devices=device_ids):
                 logits = native_loop_logits(model, args.model, residual)
@@ -1006,7 +1066,7 @@ def capture_prompt(model, ids, args, blocks, depth_names, answer_ids=None):
                 loop_log_probs.append(logits.log_softmax(dim=-1).cpu())
 
     try:
-        for block in blocks:
+        for block in (*prelude, *blocks):
             handles.append(block.register_forward_hook(observe))
         with torch.inference_mode():
             output = forward(model, args.model, ids, args.loops)
@@ -1044,9 +1104,9 @@ def capture_prompt(model, ids, args, blocks, depth_names, answer_ids=None):
     finally:
         for handle in handles:
             handle.remove()
-    if len(states) != len(depth_names):
+    if executed != len(depth_names):
         raise RuntimeError(
-            f"Expected {len(depth_names)} captured depths, got {len(states)}."
+            f"Expected {len(depth_names)} observed blocks, got {executed}."
         )
     return torch.stack(states).numpy(), prediction
 
@@ -1061,6 +1121,9 @@ def extract(
     answer_ids=None,
     instance_ids=None,
     score_weekday_words=False,
+    *,
+    capture_indices=None,
+    prelude=(),
 ):
     context = getattr(model.config, "block_size", None) or getattr(
         model.config, "max_position_embeddings", args.max_tokens
@@ -1087,7 +1150,14 @@ def extract(
             args.seed + (instance_ids[index] if instance_ids is not None else index)
         )
         states, prediction = capture_prompt(
-            model, ids, args, blocks, depth_names, answer_ids
+            model,
+            ids,
+            args,
+            blocks,
+            depth_names,
+            answer_ids,
+            capture_indices=capture_indices,
+            prelude=prelude,
         )
         if prediction is not None:
             if score_weekday_words:
@@ -1101,7 +1171,7 @@ def extract(
             raise ValueError(f"Non-finite activation at prompt {index}.")
         if activations is None:
             activations = np.empty(
-                (len(depth_names), len(prompts), states.shape[-1]), dtype=np.float32
+                (len(states), len(prompts), states.shape[-1]), dtype=np.float32
             )
         activations[:, index] = states
     return activations, predictions
@@ -1642,6 +1712,7 @@ def plot(
     evaluation=None,
     loop_readout=None,
     evolution_depths=None,
+    matched_states=None,
 ):
     """Save shared PCA and bounded joint MDS views plus optional diagnostics."""
     import matplotlib
@@ -1683,6 +1754,9 @@ def plot(
             name,
             project_curve,
             seed=run["seed"],
+            matched_states=matched_states,
+            prompts=prompts,
+            run=run,
         )
     # transform uses the same fitted mean and components at every depth.
     coordinates = pca.transform(pooled).reshape(*activations.shape[:2], -1)
@@ -1993,6 +2067,12 @@ def main(argv=None):
         help="Analyze activation geometry across completed loops or standard layers.",
     )
     parser.add_argument(
+        "--match-blocks",
+        type=int,
+        metavar="N",
+        help="Also analyze every fourth executed block through N for cross-model comparison.",
+    )
+    parser.add_argument(
         "--loop-readout",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -2025,6 +2105,16 @@ def main(argv=None):
         help="Output parent within manifolds/; model/task subfolders added. Existing task results are replaced.",
     )
     args = parser.parse_args(argv)
+    if args.match_blocks is not None:
+        if args.match_blocks < 8 or args.match_blocks % 4:
+            parser.error(
+                "--match-blocks must be a multiple of four and at least eight."
+            )
+        if args.chat_template:
+            parser.error(
+                "--match-blocks requires raw prompts. Disable --chat-template."
+            )
+        args.evolution = True
     recurrent_model = args.model in LOOPED_MODELS
     if args.device_map and (recurrent_model or args.device != "cuda"):
         parser.error("--device-map auto requires --model standard and --device cuda.")
@@ -2108,6 +2198,15 @@ def main(argv=None):
     if args.evolution:
         stride = len(blocks) if recurrent_model and args.capture == "blocks" else 1
         evolution_depths = slice(stride - 1, None, stride)
+    observed_blocks, observed_names = blocks, depth_names
+    prelude, capture_indices = (), None
+    if args.match_blocks is not None:
+        try:
+            observed_blocks, observed_names, prelude, capture_indices, positions = (
+                matched_capture_layout(model, args)
+            )
+        except ValueError as error:
+            parser.error(str(error))
     run = {
         "model": args.model,
         "model_dir": str(model_directory(args)),
@@ -2135,6 +2234,8 @@ def main(argv=None):
     }
     if args.device_map:
         run["device_map"] = model.hf_device_map
+    if args.match_blocks is not None:
+        run["match_blocks"] = args.match_blocks
     for name, prompts, labels, label, features in jobs:
         prompts = format_prompts(
             name, prompts, tokenizer, chat_template=args.chat_template
@@ -2171,9 +2272,11 @@ def main(argv=None):
         if recurrent_model and name == "weekdays":
             answer_ids = weekday_start_tokens(tokenizer)
         elif recurrent_model and name == "mod7":
+            original_prompts = prompts
             prompts, answer_ids = mod7_answer_tokens(
                 tokenizer, prompts, labels, chat_template=args.chat_template
             )
+            job_run["mod7_trailing_space_trimmed"] = prompts != original_prompts
         else:
             answer_ids = (
                 single_token_answers(
@@ -2186,19 +2289,27 @@ def main(argv=None):
                 if recurrent_model and name in REASONING_TASKS
                 else None
             )
-        activations, predictions = extract(
+        captured, predictions = extract(
             model,
             tokenizer,
             prompts,
             args,
-            blocks,
-            depth_names,
+            observed_blocks,
+            observed_names,
             answer_ids,
             instance_ids=[row["instance"] for row in labels]
             if name in REASONING_TASKS
             else None,
             score_weekday_words=recurrent_model and name == "weekdays",
+            capture_indices=capture_indices,
+            prelude=prelude,
         )
+        activations, matched_states = captured, None
+        if capture_indices is not None:
+            native_positions, matched_positions = positions
+            activations = select_depths(captured, native_positions)
+            matched_states = select_depths(captured, matched_positions)
+        del captured
         evaluation = (
             evaluate_answers(
                 predictions,
@@ -2233,8 +2344,9 @@ def main(argv=None):
             evaluation=evaluation,
             loop_readout=readout,
             evolution_depths=evolution_depths,
+            matched_states=matched_states,
         )
-        del activations
+        del activations, matched_states
         print(f"Saved plots, GIF, and PCA coordinates to {output}")
 
 

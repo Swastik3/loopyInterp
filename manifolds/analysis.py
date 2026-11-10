@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 from itertools import pairwise
+from pathlib import Path
 
 import numpy as np
 from scipy.interpolate import CubicSpline
@@ -629,19 +632,9 @@ def plot_rings(result, output, task):
     plt.close(figure)
 
 
-def save_evolution(
-    activations, labels, depth_names, depth_indices, output, task, project, *, seed
-):
-    """Analyze matched depths in RAM and save derived metrics and visualizations."""
-    # Use a basic slice supplied by the caller so block capture adds no state copy.
-    states = activations[depth_indices]
-    indices = np.arange(len(activations))[depth_indices]
+def measure_evolution(states, labels, task, project, seed):
     group_key, groups = prompt_groups(labels)
-    result = {
-        "schema_version": 1,
-        "task": task,
-        "capture_indices": indices.tolist(),
-        "depth_names": [depth_names[index] for index in indices],
+    return {
         "prompt_grouping": group_key,
         "seed": seed,
         "space": "Original activations except fitted maps (training-only shared PCA) and displayed splines (plot PCA).",
@@ -652,6 +645,60 @@ def save_evolution(
         "ring_phase": PHASE.tolist(),
         "rings": ring_series(states, labels, task, groups, project, seed),
     }
+
+
+def comparison_metadata(task, prompts, labels, run):
+    # Mod7 may trim a separator space at the tokenizer's answer boundary.
+    comparable_prompts = (
+        [prompt.rstrip(" ") for prompt in prompts] if task == "mod7" else prompts
+    )
+    examples = json.dumps(
+        list(zip(comparable_prompts, labels)),
+        sort_keys=True,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+    return {
+        "examples_sha256": hashlib.sha256(examples.encode("utf-8")).hexdigest(),
+        "prompt_count": len(prompts),
+        "prompt_format": run["prompt_format"],
+        "mod7_trailing_space_trimmed": run.get("mod7_trailing_space_trimmed", False),
+        "model": run["model"],
+        "model_type": run["architecture"]["model_type"],
+        "checkpoint": Path(run["model_dir"]).name,
+    }
+
+
+def save_evolution(
+    activations,
+    labels,
+    depth_names,
+    depth_indices,
+    output,
+    task,
+    project,
+    *,
+    seed,
+    matched_states=None,
+    prompts=None,
+    run=None,
+):
+    """Analyze native depths and an optional block grid without saving activations."""
+    indices = np.arange(len(activations))[depth_indices]
+    result = {
+        "schema_version": 1,
+        "task": task,
+        "capture_indices": indices.tolist(),
+        "depth_names": [depth_names[index] for index in indices],
+        **measure_evolution(activations[depth_indices], labels, task, project, seed),
+    }
+    if matched_states is not None:
+        result["comparison"] = comparison_metadata(task, prompts, labels, run)
+        result["matched_blocks"] = {
+            "block_counts": list(range(4, run["match_blocks"] + 1, 4)),
+            **measure_evolution(matched_states, labels, task, project, seed),
+        }
     with (output / f"evolution_{task}.json").open("w", encoding="utf-8") as file:
         json.dump(
             result, file, ensure_ascii=False, allow_nan=False, separators=(",", ":")
@@ -660,3 +707,218 @@ def save_evolution(
     plot_evolution(result, output, task)
     if result["rings"]:
         plot_rings(result, output, task)
+
+
+def load_comparison(paths):
+    if not 2 <= len(paths) <= 3:
+        raise ValueError("Supply one Qwen run and one or two recurrent runs.")
+    runs = []
+    for path in paths:
+        with path.open(encoding="utf-8") as file:
+            run = json.load(file)
+        if "comparison" not in run or "matched_blocks" not in run:
+            raise ValueError(
+                f"{path} lacks comparison metrics. Rerun with --match-blocks."
+            )
+        if run["comparison"]["prompt_format"] != "raw":
+            raise ValueError(f"{path} must use raw prompts for comparison.")
+        runs.append(run)
+    first = runs[0]
+    for run in runs[1:]:
+        if run["task"] != first["task"]:
+            raise ValueError("Comparison inputs must use the same task.")
+        if (
+            run["comparison"]["examples_sha256"]
+            != first["comparison"]["examples_sha256"]
+        ):
+            raise ValueError(
+                "Comparison inputs must have the same ordered prompts and labels."
+            )
+        if run["seed"] != first["seed"]:
+            raise ValueError("Comparison inputs must use the same analysis seed.")
+        if (
+            run["matched_blocks"]["block_counts"]
+            != first["matched_blocks"]["block_counts"]
+        ):
+            raise ValueError("Comparison inputs must use the same --match-blocks grid.")
+    roles = [run["comparison"]["model"] for run in runs]
+    if (
+        roles.count("standard") != 1
+        or len(set(roles)) != len(roles)
+        or set(roles) - {"standard", "ouro", "huginn"}
+    ):
+        raise ValueError(
+            "Supply one Qwen run and at most one run each for Ouro and Huginn."
+        )
+    baseline = runs[roles.index("standard")]
+    if not baseline["comparison"]["model_type"].startswith("qwen"):
+        raise ValueError("The standard run must be a Qwen checkpoint.")
+    return sorted(
+        runs,
+        key=lambda run: ("standard", "ouro", "huginn").index(
+            run["comparison"]["model"]
+        ),
+    )
+
+
+def comparison_label(run):
+    info = run["comparison"]
+    return f"{info['model']} ({info['checkpoint']})"
+
+
+def median_curvature(row):
+    values = [value for value in row["unit_radius_curvature"] if value is not None]
+    return float(np.median(values)) if values else None
+
+
+def plot_geometry_comparison(runs, output, *, matched):
+    import matplotlib.pyplot as plt
+
+    task = runs[0]["task"]
+    figure, axes = plt.subplots(2, 5, figsize=(20, 7), layout="constrained")
+    panels = (
+        (
+            "Participation ratio",
+            lambda data: [
+                row["participation_ratio"] for row in data["geometry"]["per_depth"]
+            ],
+        ),
+        (
+            "TwoNN dimension",
+            lambda data: [row["twonn"] for row in data["geometry"]["per_depth"]],
+        ),
+    )
+    ring_key = "Weekday" if task == "days" else "Answer"
+    ring_panels = (
+        ("First harmonic fraction", "first_harmonic_fraction"),
+        ("Minor / major axis", "minor_to_major_axis_ratio"),
+        ("Within-class spread / ring radius", "within_over_between_rms"),
+        ("Within-class participation ratio", "within_class_participation_ratio"),
+        ("Ring RMS radius (native units)", "radius"),
+        ("Median curvature at unit radius", "unit_radius_curvature"),
+        ("Distance to ring / radius", "to_ring"),
+        ("Distance to class centroid / radius", "to_correct_centroid"),
+    )
+    xlabel = "Executed blocks" if matched else "Fraction of native analysis depth"
+    for run in runs:
+        data = run["matched_blocks"] if matched else run
+        count = len(data["geometry"]["per_depth"])
+        x = data["block_counts"] if matched else np.arange(1, count + 1) / count
+        label = comparison_label(run)
+        for axis, (title, values) in zip(axes.flat, panels):
+            axis.plot(x, values(data), ".-", label=label)
+            axis.set(title=title, xlabel=xlabel)
+        if ring_key not in data["rings"]:
+            continue
+        rows = data["rings"][ring_key]["per_depth"]
+        for axis, (title, field) in zip(list(axes.flat)[2:], ring_panels):
+            axis.set(title=title, xlabel=xlabel)
+            if field == "unit_radius_curvature":
+                axis.plot(x, [median_curvature(row) for row in rows], ".-", label=label)
+            elif field in rows[0]:
+                axis.plot(x, [row[field] for row in rows], ".-", label=label)
+            else:
+                (line,) = axis.plot(
+                    x,
+                    [row["thickness"][field]["median"] for row in rows],
+                    ".-",
+                    label=label,
+                )
+                axis.plot(
+                    x,
+                    [row["thickness"][field]["p90"] for row in rows],
+                    "--",
+                    color=line.get_color(),
+                )
+                axis.set_ylabel("Median (solid), p90 (dashed)")
+    for axis in axes.flat:
+        if not axis.lines:
+            axis.set_visible(False)
+        elif matched:
+            ticks = runs[0]["matched_blocks"]["block_counts"]
+            axis.set_xticks(ticks if len(ticks) <= 9 else ticks[::2])
+        else:
+            axis.set(xticks=[0.25, 0.5, 0.75, 1], xlim=(0, 1.02))
+    axes[0, 0].legend(fontsize=8)
+    view = "executed_blocks" if matched else "relative_depth"
+    figure.suptitle(f"{task} | {xlabel}")
+    figure.savefig(output / f"{view}.png", dpi=150)
+    plt.close(figure)
+
+
+def plot_transition_comparison(runs, output):
+    import matplotlib.pyplot as plt
+
+    figure, axes = plt.subplots(2, 4, figsize=(17, 7), layout="constrained")
+    drift_fields = (
+        ("Centroid shift / target spread", "centroid_shift_over_spread"),
+        ("Relative change in pairwise distances", "relative_pairwise_distance_change"),
+    )
+    methods = ("identity", "translation", "orthogonal", "similarity", "ridge_affine")
+    for index, run in enumerate(runs):
+        data = run["matched_blocks"]
+        x = data["block_counts"][1:]
+        label, color = comparison_label(run), f"C{index}"
+        for axis, (title, field) in zip(axes.flat, drift_fields):
+            axis.plot(
+                x,
+                [row[field] for row in data["geometry"]["transitions"]],
+                ".-",
+                label=label,
+                color=color,
+            )
+            axis.set(title=title)
+        alignment = data["alignment"]
+        for axis, method in zip(list(axes.flat)[2:], methods):
+            axis.set(title=method.replace("_", " ").title(), ylabel="Held-out residual")
+            for field, style in (
+                ("per_transition_fit", ".-"),
+                ("shared_map_leave_one_transition_out", "x--"),
+            ):
+                if rows := alignment.get(field):
+                    axis.plot(x, [row[method] for row in rows], style, color=color)
+    for axis in list(axes.flat)[:-1]:
+        axis.set_xlabel("Ending block of four-block interval")
+    axes[0, 0].legend(fontsize=8)
+    axes[1, 3].axis("off")
+    axes[1, 3].text(
+        0.5,
+        0.5,
+        "Solid: fit per interval\nDashed: shared fit excluding interval",
+        ha="center",
+    )
+    figure.suptitle(f"{runs[0]['task']} | matched four-block transitions")
+    figure.savefig(output / "block_transitions.png", dpi=150)
+    plt.close(figure)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    compare = commands.add_parser(
+        "compare", help="Plot a Qwen baseline against recurrent runs."
+    )
+    compare.add_argument("runs", nargs="+", type=Path, metavar="evolution-json")
+    args = parser.parse_args(argv)
+    try:
+        runs = load_comparison(args.runs)
+        root = Path(__file__).resolve().parent
+        task = runs[0]["task"]
+        base = root / "results" / "comparisons"
+        output = (base / task).resolve()
+        if not task.isidentifier() or output != base / task:
+            raise ValueError("Invalid comparison task or result directory.")
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        compare.error(str(error))
+    import matplotlib
+
+    matplotlib.use("Agg")
+    output.mkdir(parents=True, exist_ok=True)
+    for matched in (False, True):
+        plot_geometry_comparison(runs, output, matched=matched)
+    plot_transition_comparison(runs, output)
+    print(f"Saved comparison plots to {output}")
+
+
+if __name__ == "__main__":
+    main()
