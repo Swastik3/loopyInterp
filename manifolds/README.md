@@ -217,7 +217,8 @@ assistant generation header. No `<think>` prefill or thinking-mode flag is added
 
 The saved `prompts` are the actual strings sent to the model. `run.chat_template`
 records the boolean option and `run.prompt_format` records `chat_template` or
-`raw`. Answer-token boundaries are checked after formatting for Ouro/Huginn.
+`raw`. Single-token answer boundaries are checked after formatting for the digit/grid
+tasks; weekday names use word-level scoring and variant-aware start diagnostics.
 A tokenizer needs a chat template only when the option is enabled.
 
 Rerunning a task replaces its result folder, including old plots, JSON, GIF,
@@ -267,9 +268,10 @@ not establish one reasoning step per loop.
 
 ### Weekday offsets
 
-`weekdays` deterministically generates 112 examples: every offset N from 0 to
-7, all seven starting weekdays, and both `before` and `after`. It takes no
-dataset arguments. `--hops` and `--samples-per-hop` do not change this task.
+`weekdays` deterministically generates 896 prompts. It uses eight phrasings
+for every combination of offset (0–7), starting weekday, and direction
+(`before` or `after`). It takes no dataset arguments. `--hops` and
+`--samples-per-hop` do not change this task.
 
 ```bash
 python manifolds/manifold.py --model ouro --manifold weekdays
@@ -278,22 +280,55 @@ python manifolds/manifold.py --model standard --manifold weekdays
 python manifolds/manifold.py --model ouro --manifold weekdays --chat-template
 ```
 
-The user messages have the form `3 days before Monday is` or
-`2 days after Friday is`, with singular `day` for N=1. They are wrapped in the
+The phrasings include `What's 3 days after Monday?`, `3 days post Monday is`,
+and `Start on Monday. Three days later is:`. Each uses singular `day` for N=1.
+The prompt labels in the PCA JSON record `prompt_template`. Prompts are wrapped in the
 selected tokenizer's chat template only when `--chat-template` is supplied,
 using the system instruction "Return only the weekday name. No explanation or
 reasoning." and an assistant generation header. No thinking prefill is added. Zero days returns the starting weekday;
-offsets wrap across week boundaries. Each N has exactly 14 examples and balanced
+offsets wrap across week boundaries. Each N has exactly 112 prompts and balanced
 answers. This remains separate from the reference's descriptive `days` task.
 
-For Ouro/Huginn, raw prompts use leading-space weekday answers to naturally
-complete `... is`. Chat-formatted prompts prefer bare weekday names when all
-seven are single tokens; otherwise they use leading-space variants. Ouro supports the
-bare names. Huginn uses the leading-space variants because its bare Saturday
-and Sunday names span multiple tokens. All seven candidates are checked at the
-actual formatted prompt boundary, and their exact strings/IDs are saved in the
-evaluation JSON. Reciprocal ranks refer to those exact tokens. Valid-answer
-chance is 1/7. Standard models continue to save manifold outputs only.
+For Ouro/Huginn, weekday accuracy scores the **completed first answer word**,
+case-insensitively and independently of surrounding whitespace. Both `Monday`
+and ` Monday` count as Monday. Split names such as Huginn's `Sat` + `urday`
+and `Sun` + `day` are completed before scoring. A non-weekday first word is
+incorrect; the scorer does not search a later explanation for a matching day.
+
+The original forward pass supplies the first greedy token. Only when needed,
+additional cache-free forwards read the rest of the first word and its boundary,
+up to eight generated tokens total. This can add inference time, typically one
+or two extra forwards for a short answer. Original activation hooks are removed
+before continuation, and each following example is reseeded as before, so PCA
+captures and native loop readouts still refer to the original prompt. Token or
+context limits and generated text/IDs are recorded for inspection.
+
+Per-loop probability/rank diagnostics are explicitly **weekday-start proxies**:
+they accept bare/space-prefixed, title/lowercase first-token variants, including
+initial pieces of multi-token names. Probability is summed over distinct accepted
+starts; reciprocal rank uses the best-ranked accepted start in the full
+vocabulary. The class-choice metric is labeled `Weekday-start choice`. These
+are not complete-word probabilities or whole-word accuracy. A prefix such as
+`Sat` could continue to a different word, which word-level scoring rejects.
+Final-predicted-token and KL curves keep their existing definitions.
+
+Evaluation JSON keeps `predicted_text` as the original first token and adds
+`predicted_answer`, `generated_text`, `generated_token_ids`, and
+`word_completion_status`. Targets use canonical weekday names plus explicit
+`target_token_ids`/`answer_token_groups`, rather than one whitespace-specific
+ID. The console and accuracy plot distinguish `Weekday word accuracy` from
+`Weekday-start choice`; uniform random weekday choice is 1/7. Standard models
+remain manifold-only and do not generate extra tokens.
+
+Old weekday accuracy and target-token plots used a single spelling and should
+be regenerated; saved first-token predictions alone cannot recover every
+multi-token answer.
+
+With offsets 0–7, copying the input weekday scores 25% because both 0 and 7
+are identity offsets. The accuracy plot and evaluation JSON show the copy
+baseline overall and for each offset alongside 1/7 random choice. Marginal target counts
+are balanced, but starting weekday and target are not independent; centroid
+structure alone therefore does not establish correct offset computation.
 
 Color views show the answer weekday (`day_idx`), starting weekday
 (`start_day_idx`), signed offset (`offset`), and direction (`direction`) in one
@@ -341,6 +376,13 @@ hop count for reasoning tasks. Other tasks show one group and omit the target
 panel. All per-example arrays, top tokens, and plotted means are stored in the
 existing PCA JSON under `loop_readout`. Full logit distributions and sequence
 states are discarded after each prompt; they are never saved to disk.
+
+The probability, KL, and reciprocal-rank plots shade pointwise 95% bootstrap
+intervals for their means. Resampling keeps all loops of a prompt together and
+uses the shared program, graph, or board as the sampling unit when present.
+For the fixed weekday grid, shading shows the 25th–75th percentile across
+prompts at each loop. The curves still show means. Bounds are saved alongside
+the means in `loop_readout`.
 
 ```bash
 python manifolds/manifold.py --model huginn --manifold pointer_chase --loops 8 --samples-per-hop 20
@@ -514,11 +556,10 @@ inside `pca_<task>.json` saves points, source prompt/depth indices, sampled dept
 names, stress, iteration count, and fit settings. Raw activations are not saved.
 The manual viewer continues to display the full PCA coordinates.
 
-Weekday diagnostic plots aggregate all 112 prompts: each probability/KL panel
-has one curve, accuracy is shown as two aggregate bars, and reciprocal rank
-retains its two overall token curves. No weekday graph splits curves by day
-offset. Per-offset numeric details remain available in JSON. Actual multihop
-tasks retain their existing per-hop accuracy/readout displays.
+Weekday accuracy shows paired bars overall and for offsets 0–7, pooling
+before and after at each offset. The probability, KL, and reciprocal-rank
+curves aggregate all 896 weekday prompts. Mod7 accuracy shows paired bars
+for each operation count.
 
 ## Interactive browser view
 

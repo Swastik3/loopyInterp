@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import colorsys
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -24,7 +25,6 @@ MODEL_DIRECTORIES = {
 }
 LOOPED_MODELS = {"ouro", "huginn"}
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-WEEKDAY_ANSWERS = tuple(f" {day}" for day in DAYS)
 CHAT_INSTRUCTIONS = {
     "cyclic2": "Return exactly one digit, 0-6. No explanation or reasoning.",
     "mod7": "Return exactly one digit, 0-6. No explanation or reasoning.",
@@ -82,34 +82,63 @@ def build_days():
 
 
 def build_weekdays():
-    """Fixed 112 examples: 0–7 days, seven starts, and both directions."""
+    """Use the same eight phrasings for every start, offset, and direction."""
+    numbers = ["zero", "one", "two", "three", "four", "five", "six", "seven"]
     prompts, labels = [], []
     for start, day in enumerate(DAYS):
         for direction_index, (direction, sign) in enumerate(
             (("before", -1), ("after", 1))
         ):
+            relative = "earlier" if sign < 0 else "later"
+            synonym = "prior to" if sign < 0 else "post"
+            movement = "backward" if sign < 0 else "forward"
             for count in range(8):
                 answer = (start + sign * count) % len(DAYS)
                 unit = "day" if count == 1 else "days"
-                prompts.append(f"{count} {unit} {direction} {day} is")
-                labels.append(
-                    {
-                        "answer": answer,
-                        "day_idx": answer,
-                        "day": DAYS[answer],
-                        "start_day_idx": start,
-                        "start_day": day,
-                        "direction": direction,
-                        "offset": sign * count,
-                        "hops": count,
-                        "final_state": answer,
-                        "instance": start * 2 + direction_index,
-                        "path": [
-                            (start + sign * step) % len(DAYS)
-                            for step in range(count + 1)
-                        ],
-                    }
+                spelled = numbers[count].capitalize()
+                variants = (
+                    ("completion", f"{count} {unit} {direction} {day} is"),
+                    ("spelled_offset", f"{spelled} {unit} {direction} {day} is:"),
+                    ("whats_question", f"What's {count} {unit} {direction} {day}?"),
+                    (
+                        "weekday_question",
+                        f"Which weekday is {count} {unit} {direction} {day}?",
+                    ),
+                    ("synonym", f"{count} {unit} {synonym} {day} is"),
+                    (
+                        "anchor_first",
+                        f"Start on {day}. {spelled} {unit} {relative} is:",
+                    ),
+                    (
+                        "suppose_today",
+                        f"Suppose today is {day}. What day is it {count} {unit} {relative}?",
+                    ),
+                    (
+                        "directional_move",
+                        f"From {day}, move {movement} {count} {unit}. The resulting weekday is",
+                    ),
                 )
+                for template, prompt in variants:
+                    prompts.append(prompt)
+                    labels.append(
+                        {
+                            "answer": answer,
+                            "day_idx": answer,
+                            "day": DAYS[answer],
+                            "start_day_idx": start,
+                            "start_day": day,
+                            "direction": direction,
+                            "offset": sign * count,
+                            "hops": count,
+                            "final_state": answer,
+                            "instance": start * 2 + direction_index,
+                            "prompt_template": template,
+                            "path": [
+                                (start + sign * step) % len(DAYS)
+                                for step in range(count + 1)
+                            ],
+                        }
+                    )
     return prompts, labels
 
 
@@ -610,19 +639,93 @@ def format_prompts(name, prompts, tokenizer, *, chat_template=False):
     ]
 
 
-def weekday_answer_texts(tokenizer, *, chat_template=False):
-    """Raw completions need a space; chat replies prefer bare weekday names."""
-    if not chat_template:
-        return WEEKDAY_ANSWERS
-    for candidates in (tuple(DAYS), WEEKDAY_ANSWERS):
-        if all(
-            len(tokenizer.encode(text, add_special_tokens=False)) == 1
-            for text in candidates
-        ):
-            return candidates
-    raise ValueError(
-        "This tokenizer cannot encode all seven weekday answers as single tokens."
+def token_groups(answer_ids):
+    """Normalize single-token classes and multi-variant classes to token lists."""
+    if answer_ids is None:
+        return None
+    return [
+        [int(value)] if isinstance(value, (int, np.integer)) else list(value)
+        for value in answer_ids
+    ]
+
+
+def weekday_start_tokens(tokenizer):
+    """Accepted first tokens for case/space variants, including split names."""
+    groups = []
+    for day in DAYS:
+        candidates = set()
+        for spelling in (day, day.lower()):
+            for prefix in ("", " "):
+                encoded = tokenizer.encode(prefix + spelling, add_special_tokens=False)
+                # Whitespace alone provides no information about which weekday.
+                if (
+                    encoded
+                    and encoded[0] not in tokenizer.all_special_ids
+                    and tokenizer.decode([encoded[0]]).strip()
+                ):
+                    candidates.add(encoded[0])
+        if not candidates:
+            raise ValueError(f"No weekday-start tokens found for {day}.")
+        groups.append(sorted(candidates))
+    return groups
+
+
+def parse_weekday_answer(text, *, ended=False):
+    """Read the first answer word, waiting for its boundary when necessary."""
+    match = re.fullmatch(r"\s*([A-Za-z]+)(.*)", text, flags=re.DOTALL)
+    if match is None:
+        return None, bool(text.strip()) or ended
+    word, remainder = match.groups()
+    if remainder:
+        if remainder[0].isalnum() or remainder[0] == "_":
+            return None, True
+        ended = True
+    canonical = {day.casefold(): day for day in DAYS}
+    if ended:
+        return canonical.get(word.casefold()), True
+    possible = any(day.casefold().startswith(word.casefold()) for day in DAYS)
+    return None, not possible
+
+
+def complete_weekday_answer(model, tokenizer, ids, first_token, args):
+    """Greedily finish the first word; reuse its already captured first token."""
+    generated = [first_token]
+    context = getattr(model.config, "block_size", None) or getattr(
+        model.config, "max_position_embeddings", args.max_tokens
     )
+    limit = min(context, args.max_tokens)
+    status = "answer_boundary"
+    for _ in range(8):
+        ended = generated[-1] in tokenizer.all_special_ids or len(generated) == 8
+        text = tokenizer.decode(
+            generated, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        )
+        answer, finished = parse_weekday_answer(text, ended=ended)
+        if finished:
+            status = "token_limit" if len(generated) == 8 else "answer_boundary"
+            break
+        if ids.shape[1] + len(generated) > limit:
+            answer, _ = parse_weekday_answer(text, ended=True)
+            status = "context_limit"
+            break
+        continuation = torch.tensor([generated], device=ids.device, dtype=ids.dtype)
+        with torch.inference_mode():
+            output = forward(
+                model, args.model, torch.cat((ids, continuation), dim=1), args.loops
+            )
+            logits = output.logits[0, -1].float()
+            if not torch.isfinite(logits).all():
+                raise ValueError("Non-finite weekday-completion logits.")
+            generated.append(int(logits.argmax().item()))
+            del output, logits
+    return {
+        "weekday_answer": answer,
+        "generated_text": tokenizer.decode(
+            generated, skip_special_tokens=False, clean_up_tokenization_spaces=False
+        ),
+        "generated_token_ids": generated,
+        "word_completion_status": status,
+    }
 
 
 def task_output_directory(root, name):
@@ -800,6 +903,7 @@ def native_loop_logits(model, name, residual):
 def loop_distribution_summary(log_probs, answer_ids):
     """Compare full-vocabulary distributions in RAM; return only small arrays."""
     log_probs = torch.stack(log_probs)
+    groups = token_groups(answer_ids)
     final = log_probs[-1]
     final_token = int(final.argmax().item())
     probabilities = log_probs.exp()
@@ -809,24 +913,26 @@ def loop_distribution_summary(log_probs, answer_ids):
         .clamp_min(0)
     )
 
-    def reciprocal_rank(token):
-        # Competition ranks: tied tokens share the best rank of their tie group.
-        scores = log_probs[:, token : token + 1]
+    def reciprocal_rank(tokens):
+        # For variant groups, use the best token rank (not a whole-word rank).
+        scores = log_probs[:, tokens].amax(dim=-1, keepdim=True)
         ranks = 1 + (log_probs > scores).sum(dim=-1)
         return ranks.double().reciprocal()
 
     return {
         "final_token_id": final_token,
-        "final_token_reciprocal_rank": reciprocal_rank(final_token).tolist(),
+        "final_token_reciprocal_rank": reciprocal_rank([final_token]).tolist(),
         "answer_reciprocal_ranks": torch.stack(
-            [reciprocal_rank(token) for token in answer_ids], dim=1
+            [reciprocal_rank(group) for group in groups], dim=1
         ).tolist()
         if answer_ids is not None
         else None,
         "final_token_probability": probabilities[:, final_token].tolist(),
         "kl_to_final": kl.tolist(),
         "top_token_ids": log_probs.argmax(dim=-1).tolist(),
-        "answer_probabilities": probabilities[:, answer_ids].tolist()
+        "answer_probabilities": torch.stack(
+            [probabilities[:, group].sum(dim=-1) for group in groups], dim=1
+        ).tolist()
         if answer_ids is not None
         else None,
     }
@@ -878,13 +984,19 @@ def capture_prompt(model, ids, args, blocks, depth_names, answer_ids=None):
                     raise ValueError("Non-finite final-answer logits.")
                 prediction = {}
                 if answer_ids is not None:
+                    groups = token_groups(answer_ids)
+                    scores = torch.stack(
+                        [torch.logsumexp(logits[group], dim=0) for group in groups]
+                    )
+                    probabilities = logits.softmax(dim=-1)
                     prediction.update(
                         {
                             "token_id": int(logits.argmax().item()),
-                            "choice": int(logits[answer_ids].argmax().item()),
-                            "answer_probabilities": logits.softmax(dim=-1)[answer_ids]
-                            .cpu()
-                            .tolist(),
+                            "choice": int(scores.argmax().item()),
+                            "answer_probabilities": [
+                                float(probabilities[group].sum().item())
+                                for group in groups
+                            ],
                         }
                     )
                 if readout:
@@ -916,6 +1028,7 @@ def extract(
     depth_names,
     answer_ids=None,
     instance_ids=None,
+    score_weekday_words=False,
 ):
     context = getattr(model.config, "block_size", None) or getattr(
         model.config, "max_position_embeddings", args.max_tokens
@@ -941,6 +1054,12 @@ def extract(
             model, ids, args, blocks, depth_names, answer_ids
         )
         if prediction is not None:
+            if score_weekday_words:
+                prediction.update(
+                    complete_weekday_answer(
+                        model, tokenizer, ids, prediction["token_id"], args
+                    )
+                )
             predictions.append(prediction)
         if not np.isfinite(states).all():
             raise ValueError(f"Non-finite activation at prompt {index}.")
@@ -952,27 +1071,62 @@ def extract(
     return activations, predictions
 
 
-def evaluate_answers(predictions, labels, answer_ids, tokenizer, *, group_by_hops=True):
-    """Score the actual next token and, separately, the best valid-answer choice."""
+def evaluate_answers(
+    predictions,
+    labels,
+    answer_ids,
+    tokenizer,
+    *,
+    group_by_hops=True,
+    weekday_words=False,
+):
+    """Score completed weekday words or exact tokens, plus candidate choice."""
     if len(predictions) != len(labels):
         raise ValueError("Predictions must align with every labeled prompt.")
+    groups = token_groups(answer_ids)
+    accuracy_label = (
+        "Weekday word accuracy" if weekday_words else "Unrestricted next token"
+    )
+    choice_label = "Weekday-start choice" if weekday_words else "Valid-answer choice"
+    console_accuracy = accuracy_label if weekday_words else "next-token accuracy"
+    console_choice = choice_label if weekday_words else "valid-answer"
     records = []
     for prediction, row in zip(predictions, labels):
         target = row["answer"]
-        records.append(
-            {
-                "hops": row["hops"],
-                "target": target,
-                "target_token_id": answer_ids[target],
-                "target_text": tokenizer.decode([answer_ids[target]]),
-                "predicted_token_id": prediction["token_id"],
-                "predicted_text": tokenizer.decode([prediction["token_id"]]),
-                "choice": prediction["choice"],
-                "correct": prediction["token_id"] == answer_ids[target],
-                "choice_correct": prediction["choice"] == target,
-                "target_probability": prediction["answer_probabilities"][target],
-            }
-        )
+        record = {
+            "hops": row["hops"],
+            "target": target,
+            "target_text": DAYS[target]
+            if weekday_words
+            else tokenizer.decode(groups[target]),
+            "predicted_token_id": prediction["token_id"],
+            "predicted_text": tokenizer.decode([prediction["token_id"]]),
+            "choice": prediction["choice"],
+            "choice_correct": prediction["choice"] == target,
+            "correct": prediction["weekday_answer"] == DAYS[target]
+            if weekday_words
+            else prediction["token_id"] == groups[target][0],
+            "target_probability": prediction["answer_probabilities"][target],
+        }
+        if weekday_words:
+            record.update(
+                {
+                    "copy_correct": row["start_day_idx"] == target,
+                    "target_token_ids": groups[target],
+                    "predicted_answer": prediction["weekday_answer"],
+                    **{
+                        key: prediction[key]
+                        for key in (
+                            "generated_text",
+                            "generated_token_ids",
+                            "word_completion_status",
+                        )
+                    },
+                }
+            )
+        else:
+            record["target_token_id"] = groups[target][0]
+        records.append(record)
     overall = {
         "count": len(records),
         "accuracy": float(np.mean([row["correct"] for row in records])),
@@ -990,31 +1144,76 @@ def evaluate_answers(predictions, labels, answer_ids, tokenizer, *, group_by_hop
                 np.mean([row["target_probability"] for row in group])
             ),
         }
+        if weekday_words:
+            summary["input_copy_baseline"] = float(
+                np.mean([row["copy_correct"] for row in group])
+            )
         by_hops.append(summary)
         if group_by_hops:
             print(
-                f"{hops} hops: next-token accuracy {summary['accuracy']:.1%}; valid-answer {summary['choice_accuracy']:.1%}"
+                f"{hops} hops: {console_accuracy} {summary['accuracy']:.1%}; {console_choice} {summary['choice_accuracy']:.1%}"
             )
     if not group_by_hops:
         print(
-            f"All prompts: next-token accuracy {overall['accuracy']:.1%}; valid-answer {overall['choice_accuracy']:.1%}"
+            f"All prompts: {console_accuracy} {overall['accuracy']:.1%}; {console_choice} {overall['choice_accuracy']:.1%}"
         )
     return {
         "answer_tokens": {
-            tokenizer.decode([token_id]): token_id for token_id in answer_ids
+            tokenizer.decode([token_id]): token_id
+            for group in groups
+            for token_id in group
         },
-        "scoring": "Final output logits from the same forward pass; no generated reasoning tokens. Valid-answer accuracy restricts the choice to the task's valid answer texts.",
+        "accuracy_label": accuracy_label,
+        "choice_label": choice_label,
+        "scoring": (
+            "Completed first weekday word, ignoring leading whitespace/case; greedy continuation up to 8 tokens reuses the original first token. Weekday-start choice uses probability mass over accepted first-token variants, not whole-word likelihood."
+            if weekday_words
+            else "Final output logits from the same forward pass; no generated reasoning tokens. Valid-answer accuracy restricts the choice to the task's valid answer texts."
+        ),
+        "answer_token_groups": {
+            DAYS[index]: group for index, group in enumerate(groups)
+        }
+        if weekday_words
+        else None,
         "choice_chance": 1 / len(answer_ids),
+        "input_copy_baseline": float(
+            np.mean([row["answer"] == row["start_day_idx"] for row in labels])
+        )
+        if weekday_words
+        else None,
         "overall": overall,
         "by_hops": by_hops,
         "predictions": records,
     }
 
 
+def bootstrap_readout_bounds(values, cluster_ids):
+    """Resample prompt clusters, keeping each cluster's full loop trajectories."""
+    _, cluster_index, sizes = np.unique(
+        cluster_ids, return_inverse=True, return_counts=True
+    )
+    cluster_count = len(sizes)
+    cluster_sums = np.zeros((cluster_count, *values.shape[1:]))
+    np.add.at(cluster_sums, cluster_index, values)
+    rng = np.random.default_rng(0)
+    probabilities = np.full(cluster_count, 1 / cluster_count)
+    means = []
+    for _ in range(16):
+        # Draw 1,024 replicates in batches to bound temporary memory.
+        weights = rng.multinomial(cluster_count, probabilities, size=64)
+        totals = weights @ cluster_sums.reshape(cluster_count, -1)
+        means.append(totals / (weights @ sizes)[:, None])
+    return np.percentile(np.concatenate(means), [2.5, 97.5], axis=0).reshape(
+        2, *values.shape[1:]
+    )
+
+
 def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_name):
     """Aggregate per-example readouts, grouping reasoning tasks by required hops."""
     if not predictions or "loop_readout" not in predictions[0]:
         return None
+    answer_groups = token_groups(answer_ids)
+    weekday_starts = answer_ids is not None and isinstance(answer_ids[0], (list, tuple))
     examples = []
     for prediction, row in zip(predictions, labels):
         readout = prediction["loop_readout"]
@@ -1029,7 +1228,10 @@ def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_na
         ]
         record["hops"] = row.get("hops")
         if answer_ids is not None:
-            record["target_token_id"] = answer_ids[row["answer"]]
+            if weekday_starts:
+                record["target_token_ids"] = answer_groups[row["answer"]]
+            else:
+                record["target_token_id"] = answer_groups[row["answer"]][0]
             record["target_probability"] = [
                 values[row["answer"]] for values in readout["answer_probabilities"]
             ]
@@ -1038,26 +1240,53 @@ def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_na
             ]
         examples.append(record)
 
-    def summarize_group(group):
-        summary = {"count": len(group)}
+    cluster_key = next(
+        (key for key in ("program_id", "graph_id", "board_id") if key in labels[0]),
+        None,
+    )
+    cluster_ids = (
+        [row[cluster_key] for row in labels] if cluster_key else range(len(labels))
+    )
+    band_label = (
+        "Middle 50% of prompts" if weekday_starts else "95% bootstrap CI for mean"
+    )
+    fields = [
+        field
         for field in (
             "final_token_probability",
             "kl_to_final",
             "target_probability",
             "final_token_reciprocal_rank",
             "target_reciprocal_rank",
-        ):
-            if field in group[0]:
-                summary[f"mean_{field}"] = np.mean(
-                    [row[field] for row in group], axis=0
-                ).tolist()
+        )
+        if field in examples[0]
+    ]
+
+    def summarize_group(indices):
+        values = np.array(
+            [[examples[index][field] for field in fields] for index in indices]
+        )
+        means = values.mean(axis=0)
+        if weekday_starts:
+            lower, upper = np.percentile(values, [25, 75], axis=0)
+        else:
+            lower, upper = bootstrap_readout_bounds(
+                values, [cluster_ids[index] for index in indices]
+            )
+        summary = {"count": len(indices), "bands": {}}
+        for field, mean, low, high in zip(fields, means, lower, upper):
+            key = f"mean_{field}"
+            summary[key] = mean.tolist()
+            summary["bands"][key] = {"lower": low.tolist(), "upper": high.tolist()}
         return summary
 
     groups = sorted({row["hops"] for row in examples})
     summaries = [
         {
             "hops": hops,
-            **summarize_group([row for row in examples if row["hops"] == hops]),
+            **summarize_group(
+                [index for index, row in enumerate(examples) if row["hops"] == hops]
+            ),
         }
         for hops in groups
     ]
@@ -1067,10 +1296,16 @@ def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_na
         else "predict_from_latents: norm, full-sequence coda, norm, lm_head",
         "loops": list(range(1, len(examples[0]["kl_to_final"]) + 1)),
         "probability_scope": "full vocabulary, not restricted to valid answers",
+        "target_kind": "weekday_start" if weekday_starts else "single_token",
+        "target_scope": "accepted weekday-start variants; not complete-word likelihood"
+        if weekday_starts
+        else "exact answer token",
         "rank_scope": "full vocabulary",
         "rank_definition": "1 + number of tokens with a strictly higher score; ties share best rank",
         "reciprocal_rank_definition": "1 / rank, computed per prompt before averaging",
-        "overall": summarize_group(examples),
+        "overall": summarize_group(range(len(examples))),
+        "band_label": band_label,
+        "bootstrap_unit": None if weekday_starts else (cluster_key or "prompt"),
         "kl_direction": "D_KL(p_loop || p_final)",
         "kl_units": "nats",
         "aggregation": "compute KL per prompt before averaging; final-token curves follow each prompt's final argmax token",
@@ -1515,14 +1750,31 @@ def plot(
     if evaluation is not None:
         summaries = evaluation["by_hops"]
         hops = [row["hops"] for row in summaries]
-        figure, axis = plt.subplots(figsize=(7, 4))
-        if name == "weekdays":
-            axis.bar(
-                ["Unrestricted next token", "Valid-answer choice"],
-                [
-                    evaluation["overall"]["accuracy"],
-                    evaluation["overall"]["choice_accuracy"],
-                ],
+        figure, axis = plt.subplots(figsize=(8 if name == "weekdays" else 7, 4))
+        if name in {"weekdays", "mod7"}:
+            bar_groups = summaries
+            tick_labels = [str(count) for count in hops]
+            if name == "weekdays":
+                bar_groups = [evaluation["overall"], *summaries]
+                tick_labels.insert(0, "All")
+            positions = np.arange(len(bar_groups))
+            width = 0.36
+            for shift, metric, label_key in (
+                (-width / 2, "accuracy", "accuracy_label"),
+                (width / 2, "choice_accuracy", "choice_label"),
+            ):
+                axis.bar(
+                    positions + shift,
+                    [row[metric] for row in bar_groups],
+                    width,
+                    label=evaluation[label_key],
+                )
+            axis.set(
+                xlabel="Offset in days (before and after pooled)"
+                if name == "weekdays"
+                else "Number of operations",
+                xticks=positions,
+                xticklabels=tick_labels,
             )
         else:
             axis.plot(
@@ -1543,16 +1795,37 @@ def plot(
             linestyle=":",
             label="Uniform random valid answer",
         )
-        axis.set(ylabel="Accuracy", ylim=(0, 1.05), title=run_title)
         if name == "weekdays":
-            axis.set_xlabel("All weekday prompts")
-        else:
+            axis.plot(
+                positions,
+                [
+                    evaluation["input_copy_baseline"],
+                    *(row["input_copy_baseline"] for row in summaries),
+                ],
+                "_",
+                color="0.35",
+                markersize=10,
+                label="Copy starting weekday",
+            )
+        axis.set(ylabel="Accuracy", ylim=(0, 1.05), title=run_title)
+        if name not in {"weekdays", "mod7"}:
             axis.set(xlabel="Required hops", xticks=hops)
         axis.legend(fontsize=8)
         figure.tight_layout()
         figure.savefig(output / f"accuracy_{name}.png", dpi=160)
         plt.close(figure)
     if loop_readout is not None:
+        loops = loop_readout["loops"]
+        band_label = loop_readout["band_label"]
+
+        def draw_readout(axis, group, field, label):
+            (line,) = axis.plot(loops, group[field], ".-", label=label)
+            band = group["bands"][field]
+            axis.fill_between(
+                loops, band["lower"], band["upper"], color=line.get_color(), alpha=0.18
+            )
+            return max(max(group[field]), max(band["upper"]))
+
         readout_groups = (
             [{"hops": None, **loop_readout["overall"]}]
             if name == "weekdays"
@@ -1563,26 +1836,33 @@ def plot(
             ("mean_kl_to_final", "KL(loop || final), nats"),
         ]
         if "mean_target_probability" in readout_groups[0]:
-            panels.insert(0, ("mean_target_probability", "P(correct target token)"))
+            target_title = (
+                "P(correct weekday start)"
+                if loop_readout.get("target_kind") == "weekday_start"
+                else "P(correct target token)"
+            )
+            panels.insert(0, ("mean_target_probability", target_title))
         figure, axes = plt.subplots(
             1, len(panels), figsize=(5 * len(panels), 4), squeeze=False
         )
         for axis, (field, title) in zip(axes[0], panels):
+            maximum = 0
             for group in readout_groups:
                 label = (
                     "All prompts" if group["hops"] is None else f"{group['hops']} hops"
                 )
-                axis.plot(loop_readout["loops"], group[field], ".-", label=label)
+                maximum = max(maximum, draw_readout(axis, group, field, label))
             axis.set(xlabel="Completed loops", ylabel=title, title=title)
             if "probability" in field:
-                maximum = max(max(group[field]) for group in readout_groups)
                 axis.set_ylim(0, min(1, max(maximum * 1.1, 1e-12)))
                 axis.ticklabel_format(axis="y", style="sci", scilimits=(-3, 3))
             axis.xaxis.set_major_locator(
                 matplotlib.ticker.MaxNLocator(nbins=8, integer=True)
             )
             axis.legend(fontsize=8)
-        figure.suptitle(run_title + " | native readout", fontsize=11)
+        figure.suptitle(
+            run_title + f" | native readout\nShading: {band_label}", fontsize=11
+        )
         figure.tight_layout()
         figure.savefig(output / f"readout_{name}.png", dpi=160)
         plt.close(figure)
@@ -1590,20 +1870,20 @@ def plot(
         figure, axis = plt.subplots(figsize=(8, 4))
         for field, title in (
             ("mean_final_token_reciprocal_rank", "Final-loop predicted token"),
-            ("mean_target_reciprocal_rank", "Correct target token"),
+            (
+                "mean_target_reciprocal_rank",
+                "Correct weekday start (best variant)"
+                if loop_readout.get("target_kind") == "weekday_start"
+                else "Correct target token",
+            ),
         ):
             if field in loop_readout["overall"]:
-                axis.plot(
-                    loop_readout["loops"],
-                    loop_readout["overall"][field],
-                    ".-",
-                    label=title,
-                )
+                draw_readout(axis, loop_readout["overall"], field, title)
         axis.set(
             xlabel="Completed loops",
             ylabel="Mean reciprocal rank",
             ylim=(0, 1.05),
-            title=run_title + " | full-vocabulary rank",
+            title=run_title + f" | full-vocabulary rank\nShading: {band_label}",
         )
         axis.xaxis.set_major_locator(
             matplotlib.ticker.MaxNLocator(nbins=8, integer=True)
@@ -1787,9 +2067,10 @@ def main(argv=None):
         job_run = dict(run)
         job_run["prompt_format"] = "chat_template" if args.chat_template else "raw"
         if name in REASONING_TASKS:
+            hop_counts = sorted({row["hops"] for row in labels})
             job_run["reasoning"] = {
-                "hops": sorted({row["hops"] for row in labels}),
-                "samples_per_hop": 2 * len(DAYS)
+                "hops": hop_counts,
+                "samples_per_hop": len(labels) // len(hop_counts)
                 if name == "weekdays"
                 else args.samples_per_hop,
                 "seed": args.seed,
@@ -1812,7 +2093,9 @@ def main(argv=None):
                 "model_seed_rule": "seed + instance",
             }
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
-        if recurrent_model and name == "mod7":
+        if recurrent_model and name == "weekdays":
+            answer_ids = weekday_start_tokens(tokenizer)
+        elif recurrent_model and name == "mod7":
             prompts, answer_ids = mod7_answer_tokens(
                 tokenizer, prompts, labels, chat_template=args.chat_template
             )
@@ -1823,15 +2106,7 @@ def main(argv=None):
                     prompts,
                     labels,
                     answer_count=7 if name in SEVEN_STATE_TASKS else 10,
-                    answer_texts=(
-                        GRID_TOKENS
-                        if name == "grid"
-                        else weekday_answer_texts(
-                            tokenizer, chat_template=args.chat_template
-                        )
-                        if name == "weekdays"
-                        else None
-                    ),
+                    answer_texts=(GRID_TOKENS if name == "grid" else None),
                 )
                 if recurrent_model and name in REASONING_TASKS
                 else None
@@ -1847,6 +2122,7 @@ def main(argv=None):
             instance_ids=[row["instance"] for row in labels]
             if name in REASONING_TASKS
             else None,
+            score_weekday_words=recurrent_model and name == "weekdays",
         )
         evaluation = (
             evaluate_answers(
@@ -1855,6 +2131,7 @@ def main(argv=None):
                 answer_ids,
                 tokenizer,
                 group_by_hops=name != "weekdays",
+                weekday_words=name == "weekdays",
             )
             if answer_ids is not None
             else None
