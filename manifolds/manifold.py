@@ -629,15 +629,9 @@ PLOT_FEATURES = {
 
 
 def single_token_answers(
-    tokenizer,
-    prompts,
-    labels,
-    answer_count=10,
-    answer_texts=None,
-    *,
-    check_boundary=True,
+    tokenizer, prompts, labels, answer_count=10, answer_texts=None
 ):
-    """Get answer token IDs and optionally validate the joined text boundary."""
+    """Check actual prompt boundaries, not just standalone answer tokenization."""
     answer_texts = answer_texts or [str(i) for i in range(answer_count)]
     encoded = [
         tokenizer.encode(text, add_special_tokens=False) for text in answer_texts
@@ -649,10 +643,6 @@ def single_token_answers(
     answer_ids = [tokens[0] for tokens in encoded]
     if len(set(answer_ids)) != len(encoded):
         raise ValueError("Answer texts must have distinct token IDs.")
-    if not check_boundary:
-        # Raw inference uses the already-tokenized prompt followed by a generated token.
-        # Re-encoding the joined text can merge its space with the answer.
-        return answer_ids
     for index, (prompt, row) in enumerate(zip(prompts, labels)):
         prefix = tokenizer.encode(prompt, add_special_tokens=False)
         completion = tokenizer.encode(
@@ -665,10 +655,38 @@ def single_token_answers(
     return answer_ids
 
 
+def spaced_digit_answers(
+    tokenizer, prompts, labels, *, answer_count, chat_template=False
+):
+    """Keep the answer separator at a canonical single-token boundary."""
+    if chat_template:
+        return prompts, single_token_answers(
+            tokenizer, prompts, labels, answer_count=answer_count
+        )
+    try:
+        # Ouro keeps the final space separate from its following digit.
+        return prompts, single_token_answers(
+            tokenizer, prompts, labels, answer_count=answer_count
+        )
+    except ValueError:
+        # Huginn merges space+digit: let that space belong to the answer token.
+        prompts = [prompt.rstrip(" ") for prompt in prompts]
+        answers = tuple(f" {digit}" for digit in range(answer_count))
+        return prompts, single_token_answers(
+            tokenizer, prompts, labels, answer_texts=answers
+        )
+
+
+def mod7_answer_tokens(tokenizer, prompts, labels, *, chat_template=False):
+    return spaced_digit_answers(
+        tokenizer, prompts, labels, answer_count=7, chat_template=chat_template
+    )
+
+
 def format_prompts(name, prompts, tokenizer, *, chat_template=False):
-    """End raw prompts with one space or apply the tokenizer's chat template."""
+    """Leave prompts raw by default; explicitly opt in to chat formatting."""
     if not chat_template:
-        return [prompt.rstrip(" ") + " " for prompt in prompts]
+        return prompts
     instruction = CHAT_INSTRUCTIONS.get(
         name, "Respond with only the requested answer. No explanation or reasoning."
     )
@@ -2373,6 +2391,16 @@ def main(argv=None):
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
         if recurrent_model and name == "weekdays":
             answer_ids = weekday_start_tokens(tokenizer)
+        elif recurrent_model and name in {"mod7", "age2"}:
+            original_prompts = prompts
+            prompts, answer_ids = spaced_digit_answers(
+                tokenizer,
+                prompts,
+                labels,
+                answer_count=7 if name == "mod7" else 10,
+                chat_template=args.chat_template,
+            )
+            job_run[f"{name}_trailing_space_trimmed"] = prompts != original_prompts
         else:
             answer_ids = (
                 single_token_answers(
@@ -2381,7 +2409,6 @@ def main(argv=None):
                     labels,
                     answer_count=7 if name in SEVEN_STATE_TASKS else 10,
                     answer_texts=(GRID_TOKENS if name == "grid" else None),
-                    check_boundary=args.chat_template,
                 )
                 if recurrent_model and name in REASONING_TASKS
                 else None

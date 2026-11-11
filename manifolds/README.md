@@ -118,9 +118,8 @@ count adds new graphs, rather than repeatedly sampling the same 20 questions.
 The model random seed is `seed + instance` for these tasks, pairing Huginn's
 random initial state across hop conditions for the same graph and starting digit.
 
-Before inference, each candidate answer must encode as one token. Raw scoring
-uses that token after the tokenized prompt, and chat scoring also checks the
-joined text boundary. Inference uses one forward pass per
+Before inference, the tokenizer must encode each target as exactly one added
+token at its actual prompt boundary. Inference uses one forward pass per
 example, without generated chain-of-thought, answer tokens in the input, or
 teacher forcing. Evaluation reads the model's actual final output logits;
 captured recurrent states are not treated as output logits or decoded by probes.
@@ -209,7 +208,7 @@ standard models save manifold outputs only. Rotations commute, so this easier
 variant can be solved by summing signed offsets modulo seven; it does not
 establish that the model executes the operations sequentially.
 
-All tasks use raw prompts ending in one space by default. Add `--chat-template` to wrap the selected
+All tasks use raw prompts by default. Add `--chat-template` to wrap the selected
 tasks with the tokenizer's chat template; `--no-chat-template` explicitly selects
 raw prompts. `cyclic2` uses a system instruction requesting one digit (0–6),
 and `weekdays` requests only the weekday name. Other tasks use a short
@@ -218,8 +217,8 @@ assistant generation header. No `<think>` prefill or thinking-mode flag is added
 
 The saved `prompts` are the actual strings sent to the model. `run.chat_template`
 records the boolean option and `run.prompt_format` records `chat_template` or
-`raw`. Digit and grid tasks validate the answer tokens, and chat runs also check
-their prompt boundaries. Weekday names use word-level scoring and variant-aware start diagnostics.
+`raw`. Single-token answer boundaries are checked after formatting for the digit/grid
+tasks; weekday names use word-level scoring and variant-aware start diagnostics.
 A tokenizer needs a chat template only when the option is enabled.
 
 Rerunning a task replaces its result folder, including old plots, JSON, GIF,
@@ -252,9 +251,11 @@ operator/operand sequences and starting values are paired across hop counts.
 For example, the same program can yield `(5)`, `(5+5)`, and `(5+5-2)`.
 
 Ouro/Huginn score seven valid answer tokens and retain native loop probability,
-KL, and reciprocal-rank diagnostics, grouped by hop count. Both models receive
-the trailing space as part of the raw prompt and score bare digit tokens after
-that fixed input. Actual prompt strings and answer token strings and IDs are saved.
+KL, and reciprocal-rank diagnostics, grouped by hop count. Raw prompts normally
+end in a space. Where a tokenizer merges space+digit (Huginn), that separator
+is moved from the prompt into the single answer token; Ouro retains the prompt
+space. Chat formatting uses bare digit replies. Actual prompt strings and answer
+token strings/IDs are saved, and all boundaries are checked before inference.
 Standard models remain manifold-only and do not validate or score answer tokens.
 
 Default feature views cover final residue, starting value, hops, and unreduced
@@ -644,7 +645,7 @@ Use one or both recurrent runs. The comparison writes three plots under
 by executed blocks, and drift and alignment over the same four-block intervals.
 Huginn's executed depth includes its prelude and stops at the recurrent core.
 Block count is a proxy for compute. Native CKA plots remain within each model.
-Comparison checks include the exact raw prompt strings, including trailing spaces.
+Mod7 and age2 retain tokenizer-specific trailing-space handling, recorded in the JSON.
 
 ## Interactive browser view
 
@@ -735,9 +736,9 @@ python manifolds/viewer.py manifolds/results/huginn/grid/pca_grid.json
 `grid` displays a shuffled 5×5 board containing 25 distinct words, a starting
 cell, and UP/DOWN/LEFT/RIGHT moves. A move beyond an edge leaves the position
 unchanged. The model must immediately output the final cell's word; no reasoning
-tokens are generated. Before inference, the runner checks that candidate words
-encode as distinct single tokens. Chat runs also check the answer boundary.
-The vocabulary was checked with the Ouro and Huginn tokenizers.
+tokens are generated. All candidate words must be distinct single tokens under
+the selected tokenizer, including at the actual answer boundary; this is checked
+before inference. The vocabulary was checked with the Ouro and Huginn tokenizers.
 Zero hops is a direct lookup control. Valid-answer choice accuracy has a 4%
 chance baseline for Ouro/Huginn diagnostics; unrestricted next-token accuracy is also reported for those models.
 
