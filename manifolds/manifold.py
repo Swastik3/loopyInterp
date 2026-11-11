@@ -716,6 +716,28 @@ def token_groups(answer_ids):
     ]
 
 
+def single_token_answer_variants(tokenizer, answer_ids):
+    """Keep the canonical token first and accept equivalent space variants."""
+    groups = []
+    special_ids = set(tokenizer.all_special_ids)
+    for answer_id in answer_ids:
+        text = tokenizer.decode([answer_id]).lstrip(" ")
+        group = [answer_id]
+        for spelling in (text, " " + text):
+            encoded = tokenizer.encode(spelling, add_special_tokens=False)
+            if len(encoded) != 1:
+                continue
+            token_id = encoded[0]
+            if (
+                token_id not in group
+                and token_id not in special_ids
+                and tokenizer.decode([token_id]).lstrip(" ") == text
+            ):
+                group.append(token_id)
+        groups.append(group)
+    return groups
+
+
 def weekday_start_tokens(tokenizer):
     """Accepted first tokens for case/space variants, including split names."""
     groups = []
@@ -1254,7 +1276,7 @@ def evaluate_answers(
     weekday_words=False,
     group_by_direction=False,
 ):
-    """Score completed weekday words or exact tokens, plus candidate choice."""
+    """Score completed weekday words or accepted answer tokens."""
     if len(predictions) != len(labels):
         raise ValueError("Predictions must align with every labeled prompt.")
     groups = token_groups(answer_ids)
@@ -1272,21 +1294,21 @@ def evaluate_answers(
             "target": target,
             "target_text": DAYS[target]
             if weekday_words
-            else tokenizer.decode(groups[target]),
+            else tokenizer.decode([groups[target][0]]).lstrip(" "),
+            "target_token_ids": groups[target],
             "predicted_token_id": prediction["token_id"],
             "predicted_text": tokenizer.decode([prediction["token_id"]]),
             "choice": prediction["choice"],
             "choice_correct": prediction["choice"] == target,
             "correct": prediction["weekday_answer"] == DAYS[target]
             if weekday_words
-            else prediction["token_id"] == groups[target][0],
+            else prediction["token_id"] in groups[target],
             "target_probability": prediction["answer_probabilities"][target],
         }
         if weekday_words:
             record.update(
                 {
                     "copy_correct": row["start_day_idx"] == target,
-                    "target_token_ids": groups[target],
                     "predicted_answer": prediction["weekday_answer"],
                     **{
                         key: prediction[key]
@@ -1360,13 +1382,16 @@ def evaluate_answers(
         "scoring": (
             "Completed first weekday word, ignoring leading whitespace/case; greedy continuation up to 8 tokens reuses the original first token. Weekday-start choice uses probability mass over accepted first-token variants, not whole-word likelihood."
             if weekday_words
-            else "Final output logits from the same forward pass; no generated reasoning tokens. Valid-answer accuracy restricts the choice to the task's valid answer texts."
+            else "The next token counts as correct if it matches an accepted answer variant. Valid-answer choice uses the summed probability of each answer's bare and leading-space tokens."
         ),
         "answer_token_groups": {
-            DAYS[index]: group for index, group in enumerate(groups)
-        }
-        if weekday_words
-        else None,
+            (
+                DAYS[index]
+                if weekday_words
+                else tokenizer.decode([group[0]]).lstrip(" ")
+            ): group
+            for index, group in enumerate(groups)
+        },
         "choice_chance": 1 / len(answer_ids),
         "input_copy_baseline": float(
             np.mean([row["answer"] == row[copy_label] for row in labels])
@@ -1401,12 +1426,13 @@ def bootstrap_readout_bounds(values, cluster_ids):
     )
 
 
-def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_name):
+def summarize_loop_readouts(
+    predictions, labels, answer_ids, tokenizer, model_name, *, weekday_starts=False
+):
     """Aggregate per-example readouts, grouping reasoning tasks by required hops."""
     if not predictions or "loop_readout" not in predictions[0]:
         return None
     answer_groups = token_groups(answer_ids)
-    weekday_starts = answer_ids is not None and isinstance(answer_ids[0], (list, tuple))
     examples = []
     for prediction, row in zip(predictions, labels):
         readout = prediction["loop_readout"]
@@ -1421,9 +1447,8 @@ def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_na
         ]
         record["hops"] = row.get("hops")
         if answer_ids is not None:
-            if weekday_starts:
-                record["target_token_ids"] = answer_groups[row["answer"]]
-            else:
+            record["target_token_ids"] = answer_groups[row["answer"]]
+            if not weekday_starts:
                 record["target_token_id"] = answer_groups[row["answer"]][0]
             record["target_probability"] = [
                 values[row["answer"]] for values in readout["answer_probabilities"]
@@ -1496,7 +1521,7 @@ def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_na
         "target_kind": "weekday_start" if weekday_starts else "single_token",
         "target_scope": "accepted weekday-start variants; not complete-word likelihood"
         if weekday_starts
-        else "exact answer token",
+        else "sum over accepted one-token answer variants",
         "rank_scope": "full vocabulary",
         "rank_definition": "1 + number of tokens with a strictly higher score; ties share best rank",
         "reciprocal_rank_definition": "1 / rank, computed per prompt before averaging",
@@ -2084,7 +2109,7 @@ def plot(
             target_title = (
                 "P(correct weekday start)"
                 if loop_readout.get("target_kind") == "weekday_start"
-                else "P(correct target token)"
+                else "P(correct answer)"
             )
             panels.insert(0, ("mean_target_probability", target_title))
         figure, axes = plt.subplots(
@@ -2119,7 +2144,7 @@ def plot(
                 "mean_target_reciprocal_rank",
                 "Correct weekday start (best variant)"
                 if loop_readout.get("target_kind") == "weekday_start"
-                else "Correct target token",
+                else "Correct answer (best variant)",
             ),
         ):
             if field in loop_readout["overall"]:
@@ -2413,6 +2438,8 @@ def main(argv=None):
                 if recurrent_model and name in REASONING_TASKS
                 else None
             )
+        if answer_ids is not None and name != "weekdays":
+            answer_ids = single_token_answer_variants(tokenizer, answer_ids)
         captured, predictions = extract(
             model,
             tokenizer,
@@ -2449,7 +2476,12 @@ def main(argv=None):
         )
         readout = (
             summarize_loop_readouts(
-                predictions, labels, answer_ids, tokenizer, args.model
+                predictions,
+                labels,
+                answer_ids,
+                tokenizer,
+                args.model,
+                weekday_starts=name == "weekdays",
             )
             if args.loop_readout
             else None

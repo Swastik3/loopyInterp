@@ -126,7 +126,7 @@ captured recurrent states are not treated as output logits or decoded by probes.
 
 For Ouro and Huginn, each reasoning task also saves `accuracy_<task>.png`. It distinguishes strict
 **unrestricted next-token accuracy** from **digit-only choice accuracy**, which
-selects the highest-logit token among the task's valid digits (0–9 for lookup
+selects the digit with the highest total probability among the valid digits (0–9 for lookup
 tasks, 0–6 for `cyclic`, `cyclic2`, and `mod7`). The latter isolates reasoning from
 answer-format mistakes; it is not unrestricted generation accuracy. Uniform
 random valid-answer choice scores 10% for lookup tasks and 1/7 (about 14.3%)
@@ -250,12 +250,15 @@ the default 100 is supported with counts differing by at most one. Underlying
 operator/operand sequences and starting values are paired across hop counts.
 For example, the same program can yield `(5)`, `(5+5)`, and `(5+5-2)`.
 
-Ouro/Huginn score seven valid answer tokens and retain native loop probability,
+Ouro/Huginn score seven valid digits and retain native loop probability,
 KL, and reciprocal-rank diagnostics, grouped by hop count. Raw prompts normally
 end in a space. Where a tokenizer merges space+digit (Huginn), that separator
 is moved from the prompt into the single answer token; Ouro retains the prompt
 space. Chat formatting uses bare digit replies. Actual prompt strings and answer
-token strings/IDs are saved, and all boundaries are checked before inference.
+token strings/IDs are saved, and the canonical answer boundary is checked before
+inference. An answer's bare and leading-space forms both count when they are
+available as single tokens. Correct-answer probability sums those token
+probabilities, and reciprocal rank uses the better-ranked variant.
 Standard models remain manifold-only and do not validate or score answer tokens.
 
 Default feature views cover final residue, starting value, hops, and unreduced
