@@ -1829,6 +1829,7 @@ def plot(
     loop_readout=None,
     evolution_depths=None,
     matched_states=None,
+    source_prompts=None,
 ):
     """Save shared PCA and bounded joint MDS views plus optional diagnostics."""
     import matplotlib
@@ -1872,6 +1873,7 @@ def plot(
             seed=run["seed"],
             matched_states=matched_states,
             prompts=prompts,
+            source_prompts=source_prompts,
             run=run,
         )
     # transform uses the same fitted mean and components at every depth.
@@ -2249,10 +2251,6 @@ def main(argv=None):
             parser.error(
                 "--match-blocks must be a multiple of four and at least eight."
             )
-        if args.chat_template:
-            parser.error(
-                "--match-blocks requires raw prompts. Disable --chat-template."
-            )
         args.evolution = True
     recurrent_model = args.model in LOOPED_MODELS
     if args.device_map and (recurrent_model or args.device != "cuda"):
@@ -2376,6 +2374,7 @@ def main(argv=None):
     if args.match_blocks is not None:
         run["match_blocks"] = args.match_blocks
     for name, prompts, labels, label, features in jobs:
+        source_prompts = prompts
         prompts = format_prompts(
             name, prompts, tokenizer, chat_template=args.chat_template
         )
@@ -2502,6 +2501,7 @@ def main(argv=None):
             loop_readout=readout,
             evolution_depths=evolution_depths,
             matched_states=matched_states,
+            source_prompts=source_prompts,
         )
         del activations, matched_states
         print(f"Saved plots, GIF, and PCA coordinates to {output}")

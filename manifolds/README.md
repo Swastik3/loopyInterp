@@ -629,7 +629,7 @@ in the task's result folder. The raw activations stay in RAM.
 
 ### Compare with Qwen at matched depths
 
-Run each model with the same raw task prompts, seed, and `--match-blocks` value.
+Run each model with the same task prompts, seed, and `--match-blocks` value.
 This flag includes the native evolution analysis and adds checkpoints at every
 fourth executed transformer block. The default Qwen3-4B-Base has 36 layers.
 
@@ -649,6 +649,13 @@ by executed blocks, and drift and alignment over the same four-block intervals.
 Huginn's executed depth includes its prelude and stops at the recurrent core.
 Block count is a proxy for compute. Native CKA plots remain within each model.
 Mod7 and age2 retain tokenizer-specific trailing-space handling, recorded in the JSON.
+
+For chat comparisons, add `--chat-template --output manifolds/results_chat` to
+each run and pass the resulting evolution JSON files to `analysis.py compare`.
+The comparison matches the ordered task prompts and labels before rendering
+each checkpoint's template. All inputs to a comparison must use the same
+prompt mode. Chat comparison plots go in
+`manifolds/results/comparisons/<task>/chat_template/`.
 
 ## Interactive browser view
 

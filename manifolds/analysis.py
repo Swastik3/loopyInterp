@@ -700,13 +700,17 @@ def measure_evolution(states, labels, task, project, seed):
     }
 
 
-def comparison_metadata(task, prompts, labels, run):
-    # Digit tasks may trim a separator space at the tokenizer's answer boundary.
-    comparable_prompts = (
-        [prompt.rstrip(" ") for prompt in prompts]
-        if task in {"age2", "mod7"}
-        else prompts
-    )
+def comparison_metadata(task, prompts, labels, run, *, source_prompts=None):
+    prompt_format = run["prompt_format"]
+    if prompt_format == "chat_template":
+        if source_prompts is None or len(source_prompts) != len(prompts):
+            raise ValueError("Chat comparisons require the original task prompts.")
+        comparable_prompts = source_prompts
+    elif task in {"age2", "mod7"}:
+        # Raw digit tasks may trim the separator at the tokenizer's answer boundary.
+        comparable_prompts = [prompt.rstrip(" ") for prompt in prompts]
+    else:
+        comparable_prompts = prompts
     examples = json.dumps(
         list(zip(comparable_prompts, labels)),
         sort_keys=True,
@@ -714,10 +718,10 @@ def comparison_metadata(task, prompts, labels, run):
         allow_nan=False,
         separators=(",", ":"),
     )
-    return {
+    metadata = {
         "examples_sha256": hashlib.sha256(examples.encode("utf-8")).hexdigest(),
         "prompt_count": len(prompts),
-        "prompt_format": run["prompt_format"],
+        "prompt_format": prompt_format,
         "mod7_trailing_space_trimmed": run.get("mod7_trailing_space_trimmed", False),
         **(
             {
@@ -732,6 +736,12 @@ def comparison_metadata(task, prompts, labels, run):
         "model_type": run["architecture"]["model_type"],
         "checkpoint": Path(run["model_dir"]).name,
     }
+    if prompt_format == "chat_template":
+        rendered = json.dumps(prompts, ensure_ascii=False, separators=(",", ":"))
+        metadata["rendered_prompts_sha256"] = hashlib.sha256(
+            rendered.encode("utf-8")
+        ).hexdigest()
+    return metadata
 
 
 def save_evolution(
@@ -746,6 +756,7 @@ def save_evolution(
     seed,
     matched_states=None,
     prompts=None,
+    source_prompts=None,
     run=None,
 ):
     """Analyze native depths and an optional block grid without saving activations."""
@@ -758,7 +769,9 @@ def save_evolution(
         **measure_evolution(activations[depth_indices], labels, task, project, seed),
     }
     if matched_states is not None:
-        result["comparison"] = comparison_metadata(task, prompts, labels, run)
+        result["comparison"] = comparison_metadata(
+            task, prompts, labels, run, source_prompts=source_prompts
+        )
         result["matched_blocks"] = {
             "block_counts": list(range(4, run["match_blocks"] + 1, 4)),
             **measure_evolution(matched_states, labels, task, project, seed),
@@ -784,13 +797,17 @@ def load_comparison(paths):
             raise ValueError(
                 f"{path} lacks comparison metrics. Rerun with --match-blocks."
             )
-        if run["comparison"]["prompt_format"] != "raw":
-            raise ValueError(f"{path} must use raw prompts for comparison.")
+        if run["comparison"]["prompt_format"] not in {"raw", "chat_template"}:
+            raise ValueError(f"{path} has an unsupported prompt format.")
         runs.append(run)
     first = runs[0]
     for run in runs[1:]:
         if run["task"] != first["task"]:
             raise ValueError("Comparison inputs must use the same task.")
+        if run["comparison"]["prompt_format"] != first["comparison"]["prompt_format"]:
+            raise ValueError(
+                "Comparison inputs must all use raw prompts or all use chat templates."
+            )
         if (
             run["comparison"]["examples_sha256"]
             != first["comparison"]["examples_sha256"]
@@ -828,6 +845,15 @@ def load_comparison(paths):
 def comparison_label(run):
     info = run["comparison"]
     return f"{info['model']} ({info['checkpoint']})"
+
+
+def comparison_title(run, view):
+    format_label = (
+        "native chat templates"
+        if run["comparison"]["prompt_format"] == "chat_template"
+        else "raw prompts"
+    )
+    return f"{run['task']} | {view} | {format_label}"
 
 
 def median_curvature(row, field):
@@ -904,7 +930,7 @@ def plot_geometry_comparison(runs, output, *, matched):
             axis.set(xticks=[0.25, 0.5, 0.75, 1], xlim=(0, 1.02))
     axes[0, 0].legend(fontsize=8)
     view = "executed_blocks" if matched else "relative_depth"
-    figure.suptitle(f"{task} | {xlabel}")
+    figure.suptitle(comparison_title(runs[0], xlabel))
     figure.savefig(output / f"{view}.png", dpi=150)
     plt.close(figure)
 
@@ -950,7 +976,7 @@ def plot_transition_comparison(runs, output):
         "Solid: fit per interval\nDashed: shared fit excluding interval",
         ha="center",
     )
-    figure.suptitle(f"{runs[0]['task']} | matched four-block transitions")
+    figure.suptitle(comparison_title(runs[0], "matched four-block transitions"))
     figure.savefig(output / "block_transitions.png", dpi=150)
     plt.close(figure)
 
@@ -968,8 +994,11 @@ def main(argv=None):
         root = Path(__file__).resolve().parent
         task = runs[0]["task"]
         base = root / "results" / "comparisons"
-        output = (base / task).resolve()
-        if not task.isidentifier() or output != base / task:
+        expected = base / task
+        if runs[0]["comparison"]["prompt_format"] == "chat_template":
+            expected /= "chat_template"
+        output = expected.resolve()
+        if not task.isidentifier() or output != expected:
             raise ValueError("Invalid comparison task or result directory.")
     except (KeyError, OSError, TypeError, ValueError) as error:
         compare.error(str(error))
