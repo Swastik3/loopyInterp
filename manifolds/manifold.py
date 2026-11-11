@@ -26,6 +26,7 @@ MODEL_DIRECTORIES = {
 LOOPED_MODELS = {"ouro", "huginn"}
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 CHAT_INSTRUCTIONS = {
+    "age2": "Return exactly one digit, 0-9. No explanation or reasoning.",
     "cyclic2": "Return exactly one digit, 0-6. No explanation or reasoning.",
     "mod7": "Return exactly one digit, 0-6. No explanation or reasoning.",
     "weekdays": "Return only the weekday name. No explanation or reasoning.",
@@ -177,6 +178,51 @@ def build_age():
     return [f"They are {age} years old. " for age in range(1, 100)], [
         {"age": float(age)} for age in range(1, 100)
     ]
+
+
+def build_age2():
+    """Cross every single-digit starting age with every single-digit result."""
+    prompts, labels = [], []
+    for start in range(10):
+        current = f"{start} {'year' if start == 1 else 'years'} old"
+        for answer in range(10):
+            offset = answer - start
+            years = abs(offset)
+            duration = f"{years} {'year' if years == 1 else 'years'}"
+            direction = "past" if offset < 0 else "future" if offset > 0 else "zero"
+            if offset < 0:
+                completion = f"{duration} ago, I was"
+                when = f"{duration} earlier"
+                question = f"How old was I {duration} ago?"
+            else:
+                completion = f"In {duration}, I will be"
+                when = f"{duration} later"
+                question = f"How old will I be in {duration}?"
+            variants = (
+                ("completion", f"I am {current}. {completion} "),
+                ("age_at_time", f"My age now is {start}. My age {when} is "),
+                (
+                    "years_old",
+                    f"I am {start}. {when.capitalize()}, my age in years is ",
+                ),
+                ("question", f"I am {current}. {question} Answer: "),
+            )
+            pair_id = start * 10 + answer
+            for template, prompt in variants:
+                prompts.append(prompt)
+                labels.append(
+                    {
+                        "answer": answer,
+                        "start": start,
+                        "offset": offset,
+                        "direction": direction,
+                        "hops": int(offset != 0),
+                        "pair_id": pair_id,
+                        "instance": pair_id,
+                        "prompt_template": template,
+                    }
+                )
+    return prompts, labels
 
 
 def build_temperature():
@@ -533,13 +579,21 @@ def build_grid(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
 
 CYCLIC_TASKS = {"cyclic", "cyclic2"}
 SEVEN_STATE_TASKS = CYCLIC_TASKS | {"weekdays", "mod7"}
-REASONING_TASKS = {"pointer_chase", "relation_chain", "grid", *SEVEN_STATE_TASKS}
+FIXED_REASONING_TASKS = {"weekdays", "age2"}
+REASONING_TASKS = {
+    "pointer_chase",
+    "relation_chain",
+    "grid",
+    "age2",
+    *SEVEN_STATE_TASKS,
+}
 
 
 # Add a builder returning (prompts, label dictionaries), then register it here.
 EXPERIMENTS = {
     "colors": (build_colors, "hue"),
     "age": (build_age, "age"),
+    "age2": (build_age2, "answer"),
     "temperature": (build_temperature, "fahrenheit"),
     "geography": (build_geography, "continent"),
     "days": (build_days, "day_idx"),
@@ -558,6 +612,7 @@ EXPERIMENTS = {
 
 # Primary colors remain first; additional views reuse the very same projection.
 PLOT_FEATURES = {
+    "age2": ["answer", "start", "offset", "direction"],
     "colors": ["hue", "lightness", "saturation"],
     "geography": ["latitude", "longitude", "continent"],
     "days": ["day_idx", "time_idx"],
@@ -600,20 +655,32 @@ def single_token_answers(
     return answer_ids
 
 
-def mod7_answer_tokens(tokenizer, prompts, labels, *, chat_template=False):
+def spaced_digit_answers(
+    tokenizer, prompts, labels, *, answer_count, chat_template=False
+):
     """Keep the answer separator at a canonical single-token boundary."""
     if chat_template:
-        return prompts, single_token_answers(tokenizer, prompts, labels, answer_count=7)
+        return prompts, single_token_answers(
+            tokenizer, prompts, labels, answer_count=answer_count
+        )
     try:
         # Ouro keeps the final space separate from its following digit.
-        return prompts, single_token_answers(tokenizer, prompts, labels, answer_count=7)
+        return prompts, single_token_answers(
+            tokenizer, prompts, labels, answer_count=answer_count
+        )
     except ValueError:
         # Huginn merges space+digit: let that space belong to the answer token.
         prompts = [prompt.rstrip(" ") for prompt in prompts]
-        answers = tuple(f" {digit}" for digit in range(7))
+        answers = tuple(f" {digit}" for digit in range(answer_count))
         return prompts, single_token_answers(
             tokenizer, prompts, labels, answer_texts=answers
         )
+
+
+def mod7_answer_tokens(tokenizer, prompts, labels, *, chat_template=False):
+    return spaced_digit_answers(
+        tokenizer, prompts, labels, answer_count=7, chat_template=chat_template
+    )
 
 
 def format_prompts(name, prompts, tokenizer, *, chat_template=False):
@@ -1185,6 +1252,7 @@ def evaluate_answers(
     *,
     group_by_hops=True,
     weekday_words=False,
+    group_by_direction=False,
 ):
     """Score completed weekday words or exact tokens, plus candidate choice."""
     if len(predictions) != len(labels):
@@ -1232,20 +1300,24 @@ def evaluate_answers(
             )
         else:
             record["target_token_id"] = groups[target][0]
+        if group_by_direction:
+            record["direction"] = row["direction"]
         records.append(record)
-    overall = {
-        "count": len(records),
-        "accuracy": float(np.mean([row["correct"] for row in records])),
-        "choice_accuracy": float(np.mean([row["choice_correct"] for row in records])),
-    }
+
+    def summarize(group):
+        return {
+            "count": len(group),
+            "accuracy": float(np.mean([row["correct"] for row in group])),
+            "choice_accuracy": float(np.mean([row["choice_correct"] for row in group])),
+        }
+
+    overall = summarize(records)
     by_hops = []
     for hops in sorted({row["hops"] for row in records}):
         group = [row for row in records if row["hops"] == hops]
         summary = {
             "hops": hops,
-            "count": len(group),
-            "accuracy": float(np.mean([row["correct"] for row in group])),
-            "choice_accuracy": float(np.mean([row["choice_correct"] for row in group])),
+            **summarize(group),
             "mean_target_probability": float(
                 np.mean([row["target_probability"] for row in group])
             ),
@@ -1263,6 +1335,20 @@ def evaluate_answers(
         print(
             f"All prompts: {console_accuracy} {overall['accuracy']:.1%}; {console_choice} {overall['choice_accuracy']:.1%}"
         )
+    by_direction = []
+    if group_by_direction:
+        for direction in ("past", "future", "zero"):
+            group = [row for row in records if row["direction"] == direction]
+            if group:
+                summary = {"direction": direction, **summarize(group)}
+                by_direction.append(summary)
+                print(
+                    f"{direction}: {console_accuracy} {summary['accuracy']:.1%}; "
+                    f"{console_choice} {summary['choice_accuracy']:.1%}"
+                )
+    copy_label = (
+        "start_day_idx" if weekday_words else "start" if group_by_direction else None
+    )
     return {
         "answer_tokens": {
             tokenizer.decode([token_id]): token_id
@@ -1283,12 +1369,13 @@ def evaluate_answers(
         else None,
         "choice_chance": 1 / len(answer_ids),
         "input_copy_baseline": float(
-            np.mean([row["answer"] == row["start_day_idx"] for row in labels])
+            np.mean([row["answer"] == row[copy_label] for row in labels])
         )
-        if weekday_words
+        if copy_label
         else None,
         "overall": overall,
         "by_hops": by_hops,
+        **({"by_direction": by_direction} if group_by_direction else {}),
         "predictions": records,
     }
 
@@ -1347,7 +1434,11 @@ def summarize_loop_readouts(predictions, labels, answer_ids, tokenizer, model_na
         examples.append(record)
 
     cluster_key = next(
-        (key for key in ("program_id", "graph_id", "board_id") if key in labels[0]),
+        (
+            key
+            for key in ("pair_id", "program_id", "graph_id", "board_id")
+            if key in labels[0]
+        ),
         None,
     )
     cluster_ids = (
@@ -1882,12 +1973,18 @@ def plot(
         summaries = evaluation["by_hops"]
         hops = [row["hops"] for row in summaries]
         figure, axis = plt.subplots(figsize=(8 if name == "weekdays" else 7, 4))
-        if name in {"weekdays", "mod7"}:
+        if name in {"weekdays", "mod7", "age2"}:
             bar_groups = summaries
             tick_labels = [str(count) for count in hops]
             if name == "weekdays":
                 bar_groups = [evaluation["overall"], *summaries]
                 tick_labels.insert(0, "All")
+            elif name == "age2":
+                bar_groups = [evaluation["overall"], *evaluation["by_direction"]]
+                tick_labels = [
+                    "All",
+                    *(row["direction"].title() for row in evaluation["by_direction"]),
+                ]
             positions = np.arange(len(bar_groups))
             width = 0.36
             for shift, metric, label_key in (
@@ -1903,6 +2000,8 @@ def plot(
             axis.set(
                 xlabel="Offset in days (before and after pooled)"
                 if name == "weekdays"
+                else "Time direction"
+                if name == "age2"
                 else "Number of operations",
                 xticks=positions,
                 xticklabels=tick_labels,
@@ -1938,8 +2037,23 @@ def plot(
                 markersize=10,
                 label="Copy starting weekday",
             )
+        elif name == "age2":
+            axis.plot(
+                positions,
+                [
+                    evaluation["input_copy_baseline"],
+                    *(
+                        float(row["direction"] == "zero")
+                        for row in evaluation["by_direction"]
+                    ),
+                ],
+                "_",
+                color="0.35",
+                markersize=10,
+                label="Copy starting age",
+            )
         axis.set(ylabel="Accuracy", ylim=(0, 1.05), title=run_title)
-        if name not in {"weekdays", "mod7"}:
+        if name not in {"weekdays", "mod7", "age2"}:
             axis.set(xlabel="Required hops", xticks=hops)
         axis.legend(fontsize=8)
         figure.tight_layout()
@@ -1959,7 +2073,7 @@ def plot(
 
         readout_groups = (
             [{"hops": None, **loop_readout["overall"]}]
-            if name == "weekdays"
+            if name in FIXED_REASONING_TASKS
             else loop_readout["by_hops"]
         )
         panels = [
@@ -2047,13 +2161,13 @@ def main(argv=None):
         nargs="+",
         type=int,
         default=[1, 2, 4, 8],
-        help="Required hops for configurable reasoning tasks; 0-9. Zero is a direct-answer control. Weekdays uses fixed offsets 0-7.",
+        help="Required hops for configurable reasoning tasks; 0-9. Zero is a direct-answer control. Weekdays and age2 use fixed datasets.",
     )
     parser.add_argument(
         "--samples-per-hop",
         type=int,
         default=100,
-        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic/mod7 tasks: at least 7, preferably a multiple of 7. Weekdays uses a fixed dataset and ignores these sampling options.",
+        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic/mod7 tasks: at least 7, preferably a multiple of 7. Weekdays and age2 ignore this option.",
     )
     parser.add_argument(
         "--plot-features",
@@ -2159,7 +2273,7 @@ def main(argv=None):
             try:
                 prompts, labels = (
                     builder()
-                    if name == "weekdays"
+                    if name in FIXED_REASONING_TASKS
                     else builder(args.hops, args.samples_per_hop, args.seed)
                 )
             except ValueError as error:
@@ -2248,12 +2362,16 @@ def main(argv=None):
                 "hops": hop_counts,
                 "samples_per_hop": len(labels) // len(hop_counts)
                 if name == "weekdays"
+                else None
+                if name == "age2"
                 else args.samples_per_hop,
                 "seed": args.seed,
                 "state_count": 25
                 if name == "grid"
                 else 7
                 if name in SEVEN_STATE_TASKS
+                else 10
+                if name == "age2"
                 else 20,
                 "answer_rule": (
                     "word at final cell"
@@ -2262,6 +2380,8 @@ def main(argv=None):
                     if name == "weekdays"
                     else "(start + signed operands) % 7"
                     if name == "mod7"
+                    else "start + signed offset"
+                    if name == "age2"
                     else "final_state"
                     if name in SEVEN_STATE_TASKS
                     else "final_state % 10"
@@ -2271,12 +2391,16 @@ def main(argv=None):
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
         if recurrent_model and name == "weekdays":
             answer_ids = weekday_start_tokens(tokenizer)
-        elif recurrent_model and name == "mod7":
+        elif recurrent_model and name in {"mod7", "age2"}:
             original_prompts = prompts
-            prompts, answer_ids = mod7_answer_tokens(
-                tokenizer, prompts, labels, chat_template=args.chat_template
+            prompts, answer_ids = spaced_digit_answers(
+                tokenizer,
+                prompts,
+                labels,
+                answer_count=7 if name == "mod7" else 10,
+                chat_template=args.chat_template,
             )
-            job_run["mod7_trailing_space_trimmed"] = prompts != original_prompts
+            job_run[f"{name}_trailing_space_trimmed"] = prompts != original_prompts
         else:
             answer_ids = (
                 single_token_answers(
@@ -2316,8 +2440,9 @@ def main(argv=None):
                 labels,
                 answer_ids,
                 tokenizer,
-                group_by_hops=name != "weekdays",
+                group_by_hops=name not in FIXED_REASONING_TASKS,
                 weekday_words=name == "weekdays",
+                group_by_direction=name == "age2",
             )
             if answer_ids is not None
             else None

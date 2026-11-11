@@ -10,11 +10,14 @@ from pathlib import Path
 
 import numpy as np
 from scipy.interpolate import CubicSpline
+from scipy.stats import spearmanr
 from sklearn.decomposition import PCA
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit
 
 RING_LEVELS = 7
 PHASE = np.arange(224) / 224
+AGE_LEVELS = 10
+AGE_GRID = np.linspace(0, 9, 289)
 EPS = np.finfo(np.float64).eps
 
 
@@ -25,7 +28,7 @@ def sample_indices(count, limit, seed):
 
 
 def prompt_groups(labels):
-    for key in ("prompt_template", "program_id", "graph_id", "board_id"):
+    for key in ("pair_id", "prompt_template", "program_id", "graph_id", "board_id"):
         if all(key in row for row in labels):
             return key, np.array([row[key] for row in labels])
     return "prompt", np.arange(len(labels))
@@ -258,7 +261,7 @@ def alignment_series(activations, groups, seed):
     }
 
 
-def ring_definitions(task, labels):
+def curve_definitions(task, labels):
     if task == "weekdays":
         nonidentity = np.flatnonzero([row["hops"] not in (0, 7) for row in labels])
         return [
@@ -266,7 +269,7 @@ def ring_definitions(task, labels):
             ("Start", "start_day_idx", np.arange(len(labels))),
             ("Answer, offsets 1–6", "answer", nonidentity),
         ]
-    if task in {"mod7", "cyclic", "cyclic2"}:
+    if task in {"mod7", "cyclic", "cyclic2", "age2"}:
         return [
             (name, key, np.arange(len(labels)))
             for name, key in (("Answer", "answer"), ("Start", "start"))
@@ -276,22 +279,23 @@ def ring_definitions(task, labels):
     return []
 
 
-def ring_centroids(points, classes, indices):
+def class_centroids(points, classes, indices, levels):
     return np.array(
         [
             points[indices[classes[indices] == level]].mean(axis=0)
-            for level in range(RING_LEVELS)
+            for level in range(levels)
         ]
     )
 
 
-def ring_radius(centroids):
+def centroid_spread(centroids):
+    relative = centroids - centroids[0]
     return float(
-        np.sqrt(np.square(centroids - centroids.mean(axis=0)).sum() / len(centroids))
+        np.sqrt(np.square(relative - relative.mean(axis=0)).sum() / len(relative))
     )
 
 
-def ring_folds(classes, groups):
+def curve_folds(classes, groups, levels):
     count = len(np.unique(groups))
     if count < 2:
         return []
@@ -299,22 +303,22 @@ def ring_folds(classes, groups):
     return [
         (train, test)
         for train, test in splitter.split(classes, groups=groups)
-        if len(np.unique(classes[train])) == RING_LEVELS
+        if len(np.unique(classes[train])) == levels
     ]
 
 
-def ring_thickness(points, classes, folds, weights):
-    """Measure held-out distances in the original space using seven dot products."""
+def curve_thickness(points, classes, folds, weights, distance_key):
+    """Measure held-out distances using a dot product with each class centroid."""
     distances = np.full((2, len(points)), np.nan)
     for train, test in folds:
-        centroids = ring_centroids(points, classes, train)
-        radius = ring_radius(centroids)
+        centroids = class_centroids(points, classes, train, weights.shape[1])
+        radius = centroid_spread(centroids)
         if radius == 0:
             continue
         center = centroids.mean(axis=0)
         centroids -= center
         held_out = points[test] - center
-        # Every spline sample is a linear combination of the seven centroids.
+        # Every spline sample is a linear combination of the class centroids.
         gram = centroids @ centroids.T
         curve_norms = np.sum((weights @ gram) * weights, axis=1)
         squared = (
@@ -327,7 +331,7 @@ def ring_thickness(points, classes, folds, weights):
             np.linalg.norm(held_out - centroids[classes[test]], axis=1) / radius
         )
     result = {}
-    for name, row in zip(("to_ring", "to_correct_centroid"), distances):
+    for name, row in zip((distance_key, "to_correct_centroid"), distances):
         valid = row[np.isfinite(row)]
         result[name] = {
             "count": len(valid),
@@ -340,41 +344,82 @@ def ring_thickness(points, classes, folds, weights):
     return result
 
 
-def ring_series(activations, labels, task, groups, project, seed):
-    definitions = ring_definitions(task, labels)
+def curve_series(activations, labels, task, groups, project, seed):
+    definitions = curve_definitions(task, labels)
     if not definitions:
         return {}
     result = {}
-    knots = np.linspace(0, 1, RING_LEVELS + 1)
-    identity = np.eye(RING_LEVELS)
-    basis = CubicSpline(knots, np.vstack((identity, identity[0])), bc_type="periodic")
-    weights, first, second = (basis(PHASE, nu=derivative) for derivative in range(3))
-    angles = 2 * np.pi * knots[:-1]
-    harmonic = np.column_stack((np.cos(angles), np.sin(angles)))
-    harmonic_inverse = np.linalg.pinv(harmonic)
+    ordered = task == "age2"
+    levels = AGE_LEVELS if ordered else RING_LEVELS
+    identity = np.eye(levels)
+    if ordered:
+        basis = CubicSpline(np.arange(levels), identity, bc_type="natural")
+        grid = AGE_GRID
+    else:
+        knots = np.linspace(0, 1, levels + 1)
+        basis = CubicSpline(
+            knots, np.vstack((identity, identity[0])), bc_type="periodic"
+        )
+        grid = PHASE
+        angles = 2 * np.pi * knots[:-1]
+        harmonic = np.column_stack((np.cos(angles), np.sin(angles)))
+        harmonic_inverse = np.linalg.pinv(harmonic)
+    weights, first, second = (basis(grid, nu=derivative) for derivative in range(3))
+    distance_key = "to_curve" if ordered else "to_ring"
+    curvature_key = "unit_spread_curvature" if ordered else "unit_radius_curvature"
     for name, key, indices in definitions:
         classes = np.array([labels[index][key] for index in indices])
-        if len(np.unique(classes)) != RING_LEVELS:
+        if len(np.unique(classes)) != levels:
             continue
         local_indices = np.arange(len(indices))
-        folds = ring_folds(classes, groups[indices])
+        folds = curve_folds(classes, groups[indices], levels)
         residual_indices = sample_indices(len(indices), 1024, seed)
         depths = []
         for states in activations:
             points = states[indices].astype(np.float64)
-            centroids = ring_centroids(points, classes, local_indices)
-            radius = ring_radius(centroids)
+            centroids = class_centroids(points, classes, local_indices, levels)
+            radius = centroid_spread(centroids)
             center = centroids.mean(axis=0)
             centered = centroids - center
-            coefficients = harmonic_inverse @ centered
-            axes = np.linalg.svd(coefficients, compute_uv=False)
+            if ordered:
+                u, singular, _ = np.linalg.svd(centered, full_matrices=False)
+                shape = {
+                    "centroid_rms": radius,
+                    "linearity": float(singular[0] ** 2 / np.square(singular).sum())
+                    if radius > 0
+                    else None,
+                    "age_order_spearman_abs": float(
+                        abs(spearmanr(np.arange(levels), u[:, 0]).statistic)
+                    )
+                    if radius > 0
+                    else None,
+                }
+            else:
+                coefficients = harmonic_inverse @ centered
+                axes = np.linalg.svd(coefficients, compute_uv=False)
+                shape = {
+                    "radius": radius,
+                    "first_harmonic_fraction": float(
+                        np.clip(
+                            np.square(harmonic @ coefficients).sum()
+                            / (levels * radius**2),
+                            0,
+                            1,
+                        )
+                    )
+                    if radius > 0
+                    else None,
+                    "minor_to_major_axis_ratio": float(axes[-1] / axes[0])
+                    if axes[0] > 0
+                    else None,
+                }
             within = points - centroids[classes]
             within_rms = float(np.sqrt(np.square(within).sum() / len(within)))
             residuals = within[residual_indices]
             residuals -= residuals.mean(axis=0)
-            curvature = [None] * len(PHASE)
+            curvature = [None] * len(grid)
             if radius > 0:
-                # Work on a unit-RMS ring; curvature then ignores uniform scaling.
+                # Scale to unit centroid RMS so curvature ignores uniform scaling.
                 gram = (centered / radius) @ (centered / radius).T
                 speed_squared = np.sum((first @ gram) * first, axis=1)
                 accel_squared = np.sum((second @ gram) * second, axis=1)
@@ -388,20 +433,7 @@ def ring_series(activations, labels, task, groups, project, seed):
                 ]
             depths.append(
                 {
-                    "radius": radius,
-                    "first_harmonic_fraction": float(
-                        np.clip(
-                            np.square(harmonic @ coefficients).sum()
-                            / (RING_LEVELS * radius**2),
-                            0,
-                            1,
-                        )
-                    )
-                    if radius > 0
-                    else None,
-                    "minor_to_major_axis_ratio": float(axes[-1] / axes[0])
-                    if axes[0] > 0
-                    else None,
+                    **shape,
                     "within_class_rms": within_rms,
                     "within_over_between_rms": within_rms / radius
                     if radius > 0
@@ -409,10 +441,12 @@ def ring_series(activations, labels, task, groups, project, seed):
                     "within_class_participation_ratio": participation_ratio(
                         residuals @ residuals.T
                     ),
-                    "unit_radius_curvature": curvature,
+                    curvature_key: curvature,
                     "spline_pca": project(weights @ centered + center).tolist(),
                     "centroids_pca": project(centroids).tolist(),
-                    "thickness": ring_thickness(points, classes, folds, weights),
+                    "thickness": curve_thickness(
+                        points, classes, folds, weights, distance_key
+                    ),
                 }
             )
         result[name] = {
@@ -522,37 +556,47 @@ def plot_evolution(result, output, task):
     plt.close(figure)
 
 
-def plot_rings(result, output, task):
+def curve_panels(ordered):
+    if ordered:
+        shape = (
+            ("Linearity (variance on first axis)", "linearity"),
+            ("Age order (absolute Spearman)", "age_order_spearman_abs"),
+            ("Centroid RMS spread", "centroid_rms"),
+        )
+        scale = "centroid RMS"
+        distance = ("Distance to open curve / centroid RMS", "to_curve")
+    else:
+        shape = (
+            ("Variance explained by first harmonic", "first_harmonic_fraction"),
+            ("Minor / major axis", "minor_to_major_axis_ratio"),
+            ("Ring RMS radius", "radius"),
+        )
+        scale = "ring radius"
+        distance = ("Distance to ring / radius", "to_ring")
+    return (
+        *shape,
+        (f"Within-class spread / {scale}", "within_over_between_rms"),
+        ("Within-class participation ratio", "within_class_participation_ratio"),
+        distance,
+        (f"Distance to class centroid / {scale}", "to_correct_centroid"),
+    )
+
+
+def plot_curves(result, output, task):
     import matplotlib.pyplot as plt
 
     names = result["depth_names"]
-    rings = result["rings"]
+    ordered = task == "age2"
+    levels = AGE_LEVELS if ordered else RING_LEVELS
+    spacing = (len(AGE_GRID) - 1) // (levels - 1) if ordered else len(PHASE) // levels
+    curves = result["ordered_curves" if ordered else "rings"]
+    curvature_key = "unit_spread_curvature" if ordered else "unit_radius_curvature"
     figure, axes = plt.subplots(2, 4, figsize=(18, 8), layout="constrained")
-    for axis, key, title in zip(
-        axes.flat,
-        (
-            "first_harmonic_fraction",
-            "minor_to_major_axis_ratio",
-            "radius",
-            "within_over_between_rms",
-            "within_class_participation_ratio",
-            "to_ring",
-            "to_correct_centroid",
-        ),
-        (
-            "Variance explained by first harmonic",
-            "Minor / major axis",
-            "Ring RMS radius",
-            "Within-class spread / ring radius",
-            "Within-class participation ratio",
-            "Held-out distance to ring / radius",
-            "Held-out distance to class centroid / radius",
-        ),
-    ):
+    for axis, (title, key) in zip(axes.flat, curve_panels(ordered)):
         axis.set(title=title)
         depth_ticks(axis, names)
-        for name, ring in rings.items():
-            rows = ring["per_depth"]
+        for name, curve in curves.items():
+            rows = curve["per_depth"]
             if key in rows[0]:
                 axis.plot([row[key] for row in rows], ".-", label=name)
             else:
@@ -565,27 +609,26 @@ def plot_rings(result, output, task):
                     color=line.get_color(),
                     alpha=0.65,
                 )
-        if key in ("to_ring", "to_correct_centroid"):
-            axis.set_ylabel("Median (solid), p90 (dashed)")
+        if key in ("to_ring", "to_curve", "to_correct_centroid"):
+            axis.set_ylabel("Held-out median (solid), p90 (dashed)")
     axes[1, 3].axis("off")
     axes[1, 3].legend(*axes[0, 0].get_legend_handles_labels(), loc="center")
-    figure.suptitle(f"{task} | ring geometry and tightness")
-    figure.savefig(output / f"evolution_ring_{task}.png", dpi=150)
+    kind = "curve" if ordered else "ring"
+    figure.suptitle(f"{task} | {kind} geometry and tightness")
+    figure.savefig(output / f"evolution_{kind}_{task}.png", dpi=150)
     plt.close(figure)
 
     figure, axes = plt.subplots(
-        len(rings),
+        len(curves),
         1,
-        figsize=(10, 2.6 * len(rings)),
+        figsize=(10, 2.6 * len(curves)),
         layout="constrained",
         squeeze=False,
     )
     # Compare controls on one color scale.
     arrays = [
-        np.asarray(
-            [row["unit_radius_curvature"] for row in ring["per_depth"]], dtype=float
-        )
-        for ring in rings.values()
+        np.asarray([row[curvature_key] for row in curve["per_depth"]], dtype=float)
+        for curve in curves.values()
     ]
     maximum = max(
         (
@@ -595,7 +638,7 @@ def plot_rings(result, output, task):
         ),
         default=1,
     )
-    for axis, (name, ring), array in zip(axes[:, 0], rings.items(), arrays):
+    for axis, name, array in zip(axes[:, 0], curves, arrays):
         image = axis.imshow(
             array,
             aspect="auto",
@@ -607,22 +650,26 @@ def plot_rings(result, output, task):
         axis.set(
             title=name,
             ylabel="Depth index",
-            xlabel="Cyclic label (fractional labels interpolate)",
-            xticks=np.arange(RING_LEVELS) * (len(PHASE) // RING_LEVELS),
-            xticklabels=np.arange(RING_LEVELS),
+            xlabel="Age (years)"
+            if ordered
+            else "Cyclic label (fractional labels interpolate)",
+            xticks=np.arange(levels) * spacing,
+            xticklabels=np.arange(levels),
         )
-    figure.colorbar(image, ax=list(axes[:, 0]), label="Curvature at unit RMS radius")
+    figure.colorbar(image, ax=list(axes[:, 0]), label="Curvature at unit centroid RMS")
     figure.savefig(output / f"evolution_curvature_{task}.png", dpi=150)
     plt.close(figure)
 
-    figure = plt.figure(figsize=(5 * len(rings), 4.5), layout="constrained")
+    figure = plt.figure(figsize=(5 * len(curves), 4.5), layout="constrained")
     shown = np.unique([0, len(names) // 2, len(names) - 1])
-    for index, (name, ring) in enumerate(rings.items(), start=1):
-        axis = figure.add_subplot(1, len(rings), index, projection="3d")
+    for index, (name, fitted) in enumerate(curves.items(), start=1):
+        axis = figure.add_subplot(1, len(curves), index, projection="3d")
         for depth in shown:
-            row = ring["per_depth"][depth]
+            row = fitted["per_depth"][depth]
             curve = np.asarray(row["spline_pca"])
-            (line,) = axis.plot(*np.vstack((curve, curve[0])).T, label=names[depth])
+            if not ordered:
+                curve = np.vstack((curve, curve[0]))
+            (line,) = axis.plot(*curve.T, label=names[depth])
             axis.scatter(
                 *np.asarray(row["centroids_pca"]).T, color=line.get_color(), s=12
             )
@@ -634,6 +681,7 @@ def plot_rings(result, output, task):
 
 def measure_evolution(states, labels, task, project, seed):
     group_key, groups = prompt_groups(labels)
+    curves = curve_series(states, labels, task, groups, project, seed)
     return {
         "prompt_grouping": group_key,
         "seed": seed,
@@ -643,14 +691,21 @@ def measure_evolution(states, labels, task, project, seed):
         ),
         "alignment": alignment_series(states, groups, seed),
         "ring_phase": PHASE.tolist(),
-        "rings": ring_series(states, labels, task, groups, project, seed),
+        "rings": {} if task == "age2" else curves,
+        **(
+            {"age_grid": AGE_GRID.tolist(), "ordered_curves": curves}
+            if task == "age2"
+            else {}
+        ),
     }
 
 
 def comparison_metadata(task, prompts, labels, run):
-    # Mod7 may trim a separator space at the tokenizer's answer boundary.
+    # Digit tasks may trim a separator space at the tokenizer's answer boundary.
     comparable_prompts = (
-        [prompt.rstrip(" ") for prompt in prompts] if task == "mod7" else prompts
+        [prompt.rstrip(" ") for prompt in prompts]
+        if task in {"age2", "mod7"}
+        else prompts
     )
     examples = json.dumps(
         list(zip(comparable_prompts, labels)),
@@ -664,6 +719,15 @@ def comparison_metadata(task, prompts, labels, run):
         "prompt_count": len(prompts),
         "prompt_format": run["prompt_format"],
         "mod7_trailing_space_trimmed": run.get("mod7_trailing_space_trimmed", False),
+        **(
+            {
+                "age2_trailing_space_trimmed": run.get(
+                    "age2_trailing_space_trimmed", False
+                )
+            }
+            if task == "age2"
+            else {}
+        ),
         "model": run["model"],
         "model_type": run["architecture"]["model_type"],
         "checkpoint": Path(run["model_dir"]).name,
@@ -705,8 +769,8 @@ def save_evolution(
         )
         file.write("\n")
     plot_evolution(result, output, task)
-    if result["rings"]:
-        plot_rings(result, output, task)
+    if result["rings"] or result.get("ordered_curves"):
+        plot_curves(result, output, task)
 
 
 def load_comparison(paths):
@@ -766,8 +830,8 @@ def comparison_label(run):
     return f"{info['model']} ({info['checkpoint']})"
 
 
-def median_curvature(row):
-    values = [value for value in row["unit_radius_curvature"] if value is not None]
+def median_curvature(row, field):
+    values = [value for value in row[field] if value is not None]
     return float(np.median(values)) if values else None
 
 
@@ -788,16 +852,12 @@ def plot_geometry_comparison(runs, output, *, matched):
             lambda data: [row["twonn"] for row in data["geometry"]["per_depth"]],
         ),
     )
-    ring_key = "Weekday" if task == "days" else "Answer"
-    ring_panels = (
-        ("First harmonic fraction", "first_harmonic_fraction"),
-        ("Minor / major axis", "minor_to_major_axis_ratio"),
-        ("Within-class spread / ring radius", "within_over_between_rms"),
-        ("Within-class participation ratio", "within_class_participation_ratio"),
-        ("Ring RMS radius (native units)", "radius"),
-        ("Median curvature at unit radius", "unit_radius_curvature"),
-        ("Distance to ring / radius", "to_ring"),
-        ("Distance to class centroid / radius", "to_correct_centroid"),
+    ordered = task == "age2"
+    curve_key = "Weekday" if task == "days" else "Answer"
+    curvature_key = "unit_spread_curvature" if ordered else "unit_radius_curvature"
+    shape_panels = (
+        *curve_panels(ordered),
+        ("Median curvature at unit centroid RMS", curvature_key),
     )
     xlabel = "Executed blocks" if matched else "Fraction of native analysis depth"
     for run in runs:
@@ -808,13 +868,16 @@ def plot_geometry_comparison(runs, output, *, matched):
         for axis, (title, values) in zip(axes.flat, panels):
             axis.plot(x, values(data), ".-", label=label)
             axis.set(title=title, xlabel=xlabel)
-        if ring_key not in data["rings"]:
+        curves = data.get("ordered_curves" if ordered else "rings", {})
+        if curve_key not in curves:
             continue
-        rows = data["rings"][ring_key]["per_depth"]
-        for axis, (title, field) in zip(list(axes.flat)[2:], ring_panels):
+        rows = curves[curve_key]["per_depth"]
+        for axis, (title, field) in zip(list(axes.flat)[2:], shape_panels):
             axis.set(title=title, xlabel=xlabel)
-            if field == "unit_radius_curvature":
-                axis.plot(x, [median_curvature(row) for row in rows], ".-", label=label)
+            if field == curvature_key:
+                axis.plot(
+                    x, [median_curvature(row, field) for row in rows], ".-", label=label
+                )
             elif field in rows[0]:
                 axis.plot(x, [row[field] for row in rows], ".-", label=label)
             else:

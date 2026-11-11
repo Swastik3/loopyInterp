@@ -266,6 +266,31 @@ and manual viewer behavior. Since addition/subtraction commute when expressed
 as signed operands, this task can also be solved by summing offsets; it does
 not establish one reasoning step per loop.
 
+### Age arithmetic (`age2`)
+
+`age2` uses every starting age and answer age from 0–9. Four phrasings per
+pair yield 400 prompts across 100 arithmetic problems, including ten
+zero-offset controls. For example, `I am 5 years old. In 3 years, I will be`
+expects `8`, while `I am 5 years old. 3 years ago, I was` expects `2`.
+The fixed dataset ignores `--hops` and `--samples-per-hop`.
+
+```bash
+python manifolds/manifold.py --model ouro --manifold age2 --evolution
+```
+
+Ouro and Huginn report single-digit answer accuracy overall and by time
+direction (past, future, zero), along with the usual native loop readouts.
+Copying the starting age scores 10% overall. Standard models produce geometry
+outputs. The separate reference `age` task uses prompts that state an age.
+
+With `--evolution`, `age2` fits open natural cubic splines through the
+starting-age and answer-age centroids in order from 0 to 9. It reports
+linearity (the variance explained by one axis), absolute Spearman rank
+correlation along that axis, curvature, and held-out distance to the curve
+and the assigned centroid. Distances are scaled by the training centroids'
+RMS spread. All phrasings of a start–answer pair stay in the same holdout
+group. Use `--match-blocks 36` for a comparison with Qwen.
+
 ### Weekday offsets
 
 `weekdays` deterministically generates 896 prompts. It uses eight phrasings
@@ -620,7 +645,7 @@ Use one or both recurrent runs. The comparison writes three plots under
 by executed blocks, and drift and alignment over the same four-block intervals.
 Huginn's executed depth includes its prelude and stops at the recurrent core.
 Block count is a proxy for compute. Native CKA plots remain within each model.
-Mod7 retains tokenizer-specific trailing-space handling, recorded in the JSON.
+Mod7 and age2 retain tokenizer-specific trailing-space handling, recorded in the JSON.
 
 ## Interactive browser view
 
