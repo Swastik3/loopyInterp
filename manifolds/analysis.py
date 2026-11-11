@@ -701,14 +701,8 @@ def measure_evolution(states, labels, task, project, seed):
 
 
 def comparison_metadata(task, prompts, labels, run):
-    # Digit tasks may trim a separator space at the tokenizer's answer boundary.
-    comparable_prompts = (
-        [prompt.rstrip(" ") for prompt in prompts]
-        if task in {"age2", "mod7"}
-        else prompts
-    )
     examples = json.dumps(
-        list(zip(comparable_prompts, labels)),
+        list(zip(prompts, labels)),
         sort_keys=True,
         ensure_ascii=False,
         allow_nan=False,
@@ -718,16 +712,6 @@ def comparison_metadata(task, prompts, labels, run):
         "examples_sha256": hashlib.sha256(examples.encode("utf-8")).hexdigest(),
         "prompt_count": len(prompts),
         "prompt_format": run["prompt_format"],
-        "mod7_trailing_space_trimmed": run.get("mod7_trailing_space_trimmed", False),
-        **(
-            {
-                "age2_trailing_space_trimmed": run.get(
-                    "age2_trailing_space_trimmed", False
-                )
-            }
-            if task == "age2"
-            else {}
-        ),
         "model": run["model"],
         "model_type": run["architecture"]["model_type"],
         "checkpoint": Path(run["model_dir"]).name,
