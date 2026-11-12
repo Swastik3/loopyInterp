@@ -35,10 +35,10 @@ Relative download destinations use the calling shell's current directory;
 quote paths containing spaces. With no argument, downloads go under the
 repository's `models/` regardless of the calling directory.
 
-Standard models save manifold PNGs, the depth GIF, and PCA JSON. For `weekdays`
-they also score the final prediction using the native output head and save
-`accuracy_weekdays.png` and the `evaluation` JSON section. Intermediate
-readout diagnostics apply to Ouro and Huginn.
+Standard models save manifold PNGs, the depth GIF, and PCA JSON. For `weekdays`,
+`age2`, and `mod7`, they also score the final prediction using the native
+output head and save `accuracy_<task>.png` and the `evaluation` JSON section.
+Intermediate readout diagnostics apply to Ouro and Huginn.
 
 Ouro-2.6B has 48 shared blocks: at the default four loops, `--capture loops`
 records four states per prompt and `--capture blocks` records 192. Layer counts
@@ -257,7 +257,7 @@ token strings/IDs are saved, and the canonical answer boundary is checked before
 inference. An answer's bare and leading-space forms both count when they are
 available as single tokens. Correct-answer probability sums those token
 probabilities, and reciprocal rank uses the better-ranked variant.
-Standard models remain manifold-only and do not validate or score answer tokens.
+Standard models report final-answer accuracy by operation count.
 
 Default feature views cover final residue, starting value, hops, and unreduced
 `raw_result`, including PCA, MDS, and PCA centroids. JSON labels retain applied
@@ -281,8 +281,9 @@ python manifolds/manifold.py --model ouro --manifold age2 --evolution
 
 Ouro and Huginn report single-digit answer accuracy overall and by time
 direction (past, future, zero), along with the usual native loop readouts.
-Copying the starting age scores 10% overall. Standard models produce geometry
-outputs. The separate reference `age` task uses prompts that state an age.
+Copying the starting age scores 10% overall. Standard models report final
+accuracy overall and by time direction. The separate reference `age` task uses
+prompts that state an age.
 
 With `--evolution`, `age2` fits open natural cubic splines through the
 starting-age and answer-age centroids in order from 0 to 9. It reports
@@ -417,8 +418,8 @@ python manifolds/manifold.py --model huginn --manifold date --no-loop-readout
 ```
 
 With `--capture blocks`, the readout still occurs only after each complete
-loop, not after every internal block. Standard models score final answers on weekdays
-but do not receive these loop-specific diagnostics. Rerunning replaces the selected task's result folder;
+loop, not after every internal block. Standard models score final answers on
+`weekdays`, `age2`, and `mod7`. Rerunning replaces the selected task's result folder;
 choose another `--output` to retain an earlier run.
 
 This is a halt-and-read diagnostic: early-loop states are interpreted through

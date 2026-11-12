@@ -2430,7 +2430,7 @@ def main(argv=None):
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
         if name == "weekdays":
             answer_ids = weekday_start_tokens(tokenizer)
-        elif recurrent_model and name in {"mod7", "age2"}:
+        elif name in {"mod7", "age2"}:
             original_prompts = prompts
             prompts, answer_ids = spaced_digit_answers(
                 tokenizer,
