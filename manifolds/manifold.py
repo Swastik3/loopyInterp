@@ -11,6 +11,7 @@ import colorsys
 import json
 import re
 import shutil
+from inspect import signature
 from pathlib import Path
 
 import numpy as np
@@ -800,7 +801,11 @@ def complete_weekday_answer(model, tokenizer, ids, first_token, args):
         continuation = torch.tensor([generated], device=ids.device, dtype=ids.dtype)
         with torch.inference_mode():
             output = forward(
-                model, args.model, torch.cat((ids, continuation), dim=1), args.loops
+                model,
+                args.model,
+                torch.cat((ids, continuation), dim=1),
+                args.loops,
+                score_answer=True,
             )
             logits = output.logits[0, -1].float()
             if not torch.isfinite(logits).all():
@@ -927,7 +932,7 @@ def load_model(args):
     return model.eval(), tokenizer
 
 
-def forward(model, name, ids, loops):
+def forward(model, name, ids, loops, *, score_answer=False):
     """Use each architecture's own implementation without KV caching."""
     if name == "ouro":
         original = model.model.total_ut_steps
@@ -953,7 +958,17 @@ def forward(model, name, ids, loops):
                 "return_stats": False,
             },
         )
-    # Standard runs capture the backbone only; never construct vocabulary logits.
+    if score_answer:
+        # Use the model's final normalization and output head. Qwen can emit
+        # just the last position's logits, saving a sequence-length allocation.
+        parameters = signature(type(model).forward).parameters
+        options = {}
+        if "logits_to_keep" in parameters:
+            options["logits_to_keep"] = 1
+        elif "num_logits_to_keep" in parameters:
+            options["num_logits_to_keep"] = 1
+        return model(input_ids=ids, use_cache=False, **options)
+
     backbone = model.base_model
     if backbone is model:
         raise ValueError(
@@ -1110,8 +1125,6 @@ def capture_prompt(
     """Observe last-token residuals; always remove hooks, including on failure."""
     states, handles = [], []
     prediction = None
-    if args.model not in LOOPED_MODELS:
-        answer_ids = None
     readout = getattr(args, "loop_readout", True) and args.model in LOOPED_MODELS
     loop_log_probs = []
     executed = 0
@@ -1158,7 +1171,9 @@ def capture_prompt(
         for block in (*prelude, *blocks):
             handles.append(block.register_forward_hook(observe))
         with torch.inference_mode():
-            output = forward(model, args.model, ids, args.loops)
+            output = forward(
+                model, args.model, ids, args.loops, score_answer=answer_ids is not None
+            )
             if answer_ids is not None or readout:
                 logits = output.logits[0, -1].float()
                 if not torch.isfinite(logits).all():
@@ -2217,7 +2232,7 @@ def main(argv=None):
         "--loop-readout",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Use each looped model's native final readout at every loop (default). Disable with --no-loop-readout. Standard models always produce manifolds only.",
+        help="Use each looped model's native final readout at every loop (default). Disable with --no-loop-readout.",
     )
     parser.add_argument(
         "--pca-basis",
@@ -2413,7 +2428,7 @@ def main(argv=None):
                 "model_seed_rule": "seed + instance",
             }
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
-        if recurrent_model and name == "weekdays":
+        if name == "weekdays":
             answer_ids = weekday_start_tokens(tokenizer)
         elif recurrent_model and name in {"mod7", "age2"}:
             original_prompts = prompts
@@ -2450,7 +2465,7 @@ def main(argv=None):
             instance_ids=[row["instance"] for row in labels]
             if name in REASONING_TASKS
             else None,
-            score_weekday_words=recurrent_model and name == "weekdays",
+            score_weekday_words=name == "weekdays",
             capture_indices=capture_indices,
             prelude=prelude,
         )

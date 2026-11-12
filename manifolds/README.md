@@ -35,12 +35,10 @@ Relative download destinations use the calling shell's current directory;
 quote paths containing spaces. With no argument, downloads go under the
 repository's `models/` regardless of the calling directory.
 
-Standard models always run the backbone without the vocabulary head and save
-only manifold PNGs, the depth GIF, and PCA JSON. No answer-token validation,
-accuracy scores, token probabilities, KL diagnostics, or diagnostic JSON sections
-are produced, even with `--loop-readout`. All saved scalar feature colorings and
-the manually invoked viewer remain available. The diagnostics described below
-apply only to Ouro and Huginn.
+Standard models save manifold PNGs, the depth GIF, and PCA JSON. For `weekdays`
+they also score the final prediction using the native output head and save
+`accuracy_weekdays.png` and the `evaluation` JSON section. Intermediate
+readout diagnostics apply to Ouro and Huginn.
 
 Ouro-2.6B has 48 shared blocks: at the default four loops, `--capture loops`
 records four states per prompt and `--capture blocks` records 192. Layer counts
@@ -317,7 +315,7 @@ reasoning." and an assistant generation header. No thinking prefill is added. Ze
 offsets wrap across week boundaries. Each N has exactly 112 prompts and balanced
 answers. This remains separate from the reference's descriptive `days` task.
 
-For Ouro/Huginn, weekday accuracy scores the **completed first answer word**,
+For all models, weekday accuracy scores the **completed first answer word**,
 case-insensitively and independently of surrounding whitespace. Both `Monday`
 and ` Monday` count as Monday. Split names such as Huginn's `Sat` + `urday`
 and `Sun` + `day` are completed before scoring. A non-weekday first word is
@@ -345,8 +343,8 @@ Evaluation JSON keeps `predicted_text` as the original first token and adds
 `word_completion_status`. Targets use canonical weekday names plus explicit
 `target_token_ids`/`answer_token_groups`, rather than one whitespace-specific
 ID. The console and accuracy plot distinguish `Weekday word accuracy` from
-`Weekday-start choice`; uniform random weekday choice is 1/7. Standard models
-remain manifold-only and do not generate extra tokens.
+`Weekday-start choice`. Uniform random weekday choice is 1/7. Standard models
+report the final prediction overall and by offset.
 
 Old weekday accuracy and target-token plots used a single spelling and should
 be regenerated; saved first-token predictions alone cannot recover every
@@ -419,7 +417,7 @@ python manifolds/manifold.py --model huginn --manifold date --no-loop-readout
 ```
 
 With `--capture blocks`, the readout still occurs only after each complete
-loop, not after every internal block. Standard models keep final-answer scoring
+loop, not after every internal block. Standard models score final answers on weekdays
 but do not receive these loop-specific diagnostics. Rerunning replaces the selected task's result folder;
 choose another `--output` to retain an earlier run.
 
@@ -466,8 +464,7 @@ per-prompt reciprocals rather than taking the reciprocal of an average rank.
 The existing PCA JSON's `loop_readout` section saves per-example
 `final_token_reciprocal_rank` and `target_reciprocal_rank`, plus overall and
 per-hop means. Full logits and raw activations are not saved. These diagnostics
-apply only to Ouro/Huginn and are omitted with `--no-loop-readout`; standard
-models remain manifold-only.
+apply only to Ouro/Huginn and are omitted with `--no-loop-readout`.
 
 ## Plots and capture
 
@@ -800,8 +797,7 @@ not a measured GPU peak. Use the existing BF16 default on supported GPUs, or
 The checkpoint lives in `models/qwen3-4b-base/`; old Qwen3-8B-Base weights in
 `models/standard/` are preserved and never selected by the new default. Existing
 `--model-dir` arguments must point to the new folder to use 4B. Result folders
-remain `manifolds/results/standard/<task>/`, and standard models still produce
-manifold plots and coordinates only.
+remain `manifolds/results/standard/<task>/`.
 
 ```bash
 hf download Qwen/Qwen3-4B-Base --local-dir models/qwen3-4b-base
