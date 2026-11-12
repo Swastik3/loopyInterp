@@ -707,6 +707,18 @@ def format_prompts(name, prompts, tokenizer, *, chat_template=False):
     ]
 
 
+def append_gold_answers(name, prompts, labels, *, chat_template):
+    """Put the gold answer at the end of the raw or rendered chat prompt."""
+    vocabulary = DAYS if name == "weekdays" else GRID_TOKENS if name == "grid" else None
+    completed = []
+    for prompt, row in zip(prompts, labels, strict=True):
+        answer = row["answer"]
+        text = vocabulary[answer] if vocabulary is not None else str(answer)
+        separator = "" if chat_template or prompt[-1:].isspace() else " "
+        completed.append(prompt + separator + text)
+    return completed
+
+
 def token_groups(answer_ids):
     """Normalize single-token classes and multi-variant classes to token lists."""
     if answer_ids is None:
@@ -1903,6 +1915,8 @@ def plot(
         f"{name} | {run['model']} | {run['loops']} pass(es) | "
         f"{run['dtype']} | seed {run['seed']}"
     )
+    if run.get("with_answer"):
+        run_title += " | supplied answer"
     features = plot_features or [label]
     centroid_metadata = {}
     for feature in features:
@@ -2199,6 +2213,11 @@ def main(argv=None):
         help="Wrap selected tasks with the tokenizer's chat template (default: raw prompts).",
     )
     parser.add_argument(
+        "--with-answer",
+        action="store_true",
+        help="Append the gold answer and analyze its final token as a geometry control.",
+    )
+    parser.add_argument(
         "--hops",
         nargs="+",
         type=int,
@@ -2270,7 +2289,7 @@ def main(argv=None):
     recurrent_model = args.model in LOOPED_MODELS
     if args.device_map and (recurrent_model or args.device != "cuda"):
         parser.error("--device-map auto requires --model standard and --device cuda.")
-    args.loop_readout = args.loop_readout and recurrent_model
+    args.loop_readout = args.loop_readout and recurrent_model and not args.with_answer
     args.loops = (
         args.loops
         if args.loops is not None
@@ -2291,16 +2310,25 @@ def main(argv=None):
         parser.error("Hop counts must be between 0 and 9.")
     if args.samples_per_hop < 1:
         parser.error("--samples-per-hop must be positive.")
-    root = ((args.output or HERE / "results") / args.model).resolve()
+    default_output = HERE / ("results_with_answer" if args.with_answer else "results")
+    root = ((args.output or default_output) / args.model).resolve()
     if not root.is_relative_to(HERE):
         parser.error("All outputs must stay within the manifolds directory.")
     names = (
-        list(EXPERIMENTS)
+        [
+            name
+            for name in EXPERIMENTS
+            if not args.with_answer or name in REASONING_TASKS
+        ]
         if "all" in args.manifold
         else list(dict.fromkeys(args.manifold))
     )
     jobs = []
     for name in names:
+        if args.with_answer and name not in REASONING_TASKS:
+            parser.error(
+                f"--with-answer requires a reasoning task with gold answers. Got {name}."
+            )
         try:
             task_output_directory(root, name)
         except ValueError as error:
@@ -2376,6 +2404,7 @@ def main(argv=None):
         "loops": args.loops,
         "capture": args.capture if recurrent_model else "layers",
         "chat_template": args.chat_template,
+        "with_answer": args.with_answer,
         "pca_basis": args.pca_basis,
         "loop_readout": args.loop_readout and args.model in LOOPED_MODELS,
         "layers_path": args.layers_path,
@@ -2428,7 +2457,12 @@ def main(argv=None):
                 "model_seed_rule": "seed + instance",
             }
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
-        if name == "weekdays":
+        if args.with_answer:
+            prompts = append_gold_answers(
+                name, prompts, labels, chat_template=args.chat_template
+            )
+            answer_ids = None
+        elif name == "weekdays":
             answer_ids = weekday_start_tokens(tokenizer)
         elif name in {"mod7", "age2"}:
             original_prompts = prompts
@@ -2465,7 +2499,7 @@ def main(argv=None):
             instance_ids=[row["instance"] for row in labels]
             if name in REASONING_TASKS
             else None,
-            score_weekday_words=name == "weekdays",
+            score_weekday_words=name == "weekdays" and not args.with_answer,
             capture_indices=capture_indices,
             prelude=prelude,
         )

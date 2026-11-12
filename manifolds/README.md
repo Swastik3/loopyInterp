@@ -625,6 +625,23 @@ in the task's result folder. The raw activations stay in RAM.
   an answer ring for offsets 1–6. Mod7 and cyclic tasks compare start and answer
   rings.
 
+### Supply the gold answer as a geometry control
+
+Use `--with-answer` to append the gold answer and capture activations at its
+last token. In chat mode the answer follows the assistant header. The flag
+applies to reasoning tasks with gold answers, and `--manifold all` selects
+those tasks. These runs save geometry and skip answer scoring and loop readouts.
+
+```bash
+python manifolds/manifold.py --model huginn --manifold weekdays age2 mod7 \
+  --chat-template --with-answer --match-blocks 36
+```
+
+The default output is `manifolds/results_with_answer/<model>/<task>/`. For
+cross-model comparisons, pass evolution JSONs with the same `--with-answer`
+setting. Supplied-answer comparisons add a `with_answer/` subfolder to the
+usual comparison path.
+
 ### Compare with Qwen at matched depths
 
 Run each model with the same task prompts, seed, and `--match-blocks` value.
