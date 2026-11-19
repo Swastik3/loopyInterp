@@ -5,11 +5,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from itertools import pairwise
+from itertools import combinations, pairwise
 from pathlib import Path
 
 import numpy as np
 from scipy.interpolate import CubicSpline
+from scipy.spatial.distance import pdist, squareform
 from scipy.stats import spearmanr
 from sklearn.decomposition import PCA
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit
@@ -18,6 +19,7 @@ RING_LEVELS = 7
 PHASE = np.arange(224) / 224
 AGE_LEVELS = 10
 AGE_GRID = np.linspace(0, 9, 289)
+TOPOLOGY_SHUFFLES = 99
 EPS = np.finfo(np.float64).eps
 
 
@@ -28,7 +30,7 @@ def sample_indices(count, limit, seed):
 
 
 def prompt_groups(labels):
-    for key in ("pair_id", "prompt_template", "program_id", "graph_id", "board_id"):
+    for key in ("pair_id", "prompt_template", "program_id"):
         if all(key in row for row in labels):
             return key, np.array([row[key] for row in labels])
     return "prompt", np.arange(len(labels))
@@ -269,13 +271,11 @@ def curve_definitions(task, labels):
             ("Start", "start_day_idx", np.arange(len(labels))),
             ("Answer, offsets 1–6", "answer", nonidentity),
         ]
-    if task in {"mod7", "cyclic", "cyclic2", "age2"}:
+    if task in {"mod7", "age"}:
         return [
             (name, key, np.arange(len(labels)))
             for name, key in (("Answer", "answer"), ("Start", "start"))
         ]
-    if task == "days":
-        return [("Weekday", "day_idx", np.arange(len(labels)))]
     return []
 
 
@@ -293,6 +293,96 @@ def centroid_spread(centroids):
     return float(
         np.sqrt(np.square(relative - relative.mean(axis=0)).sum() / len(relative))
     )
+
+
+def rips_h1_intervals(distances):
+    """Find positive-length H1 intervals for a small distance matrix, over F2."""
+    vertices = range(len(distances))
+    filtration = [(0.0, (vertex,)) for vertex in vertices]
+    for size in (2, 3):
+        for simplex in combinations(vertices, size):
+            threshold = max(distances[i, j] for i, j in combinations(simplex, 2))
+            filtration.append((float(threshold), simplex))
+    # Include faces before cofaces at a shared threshold.
+    filtration.sort(key=lambda cell: (cell[0], len(cell[1]), cell[1]))
+    indices = {simplex: i for i, (_, simplex) in enumerate(filtration)}
+    reduced_columns = {}
+    intervals = []
+    for death, simplex in filtration:
+        if len(simplex) == 1:
+            continue
+        boundary = {
+            indices[face] for face in combinations(simplex, len(simplex) - 1)
+        }
+        while boundary:
+            pivot = max(boundary)
+            if pivot in reduced_columns:
+                boundary ^= reduced_columns[pivot]
+                continue
+            reduced_columns[pivot] = boundary
+            birth = filtration[pivot][0]
+            if len(simplex) == 3 and death > birth:
+                intervals.append([birth, death])
+            break
+    return sorted(intervals)
+
+
+def longest_normalized_h1(intervals, spread):
+    longest = max((death - birth for birth, death in intervals), default=0.0)
+    return longest / spread if spread > 0 else 0.0
+
+
+def centroid_shuffle_weights(classes, labels, task, levels, seed):
+    """Shuffle assignments within prompt strata, reusing each shuffle at every depth."""
+    fields = {
+        "weekdays": ("prompt_template", "offset"),
+        "age": ("prompt_template",),
+    }.get(task, ("hops",))
+    strata = {}
+    for i, label in enumerate(labels):
+        key = tuple(label.get(field) for field in fields)
+        strata.setdefault(key, []).append(i)
+    exchangeable = [
+        indices for indices in strata.values() if len(np.unique(classes[indices])) > 1
+    ]
+    if not exchangeable:
+        return None, fields
+    rng = np.random.default_rng(seed)
+    weights = np.zeros((TOPOLOGY_SHUFFLES, levels, len(classes)))
+    counts = np.bincount(classes, minlength=levels)
+    columns = np.arange(len(classes))
+    for replicate in weights:
+        shuffled = classes.copy()
+        for indices in exchangeable:
+            shuffled[indices] = rng.permutation(classes[indices])
+        replicate[shuffled, columns] = 1 / counts[shuffled]
+    return weights, fields
+
+
+def centroid_topology(points, centroids, spread, shuffle_weights):
+    distances = squareform(pdist(centroids))
+    intervals = rips_h1_intervals(distances)
+    shuffled_p95 = None
+    if shuffle_weights is not None:
+        # Remove the common activation mean before aggregating centroids.
+        repeats, levels, count = shuffle_weights.shape
+        centered = points - points.mean(axis=0)
+        shuffled_centroids = (shuffle_weights.reshape(-1, count) @ centered).reshape(
+            repeats, levels, points.shape[1]
+        )
+        lifetimes = [
+            longest_normalized_h1(
+                rips_h1_intervals(squareform(pdist(cloud))), centroid_spread(cloud)
+            )
+            for cloud in shuffled_centroids
+        ]
+        shuffled_p95 = float(np.percentile(lifetimes, 95))
+    return {
+        "centroid_distances": distances.tolist(),
+        "h1_intervals": intervals,
+        "longest_h1_over_rms": longest_normalized_h1(intervals, spread),
+        "shuffled_h1_over_rms_p95": shuffled_p95,
+    }
 
 
 def curve_folds(classes, groups, levels):
@@ -349,7 +439,7 @@ def curve_series(activations, labels, task, groups, project, seed):
     if not definitions:
         return {}
     result = {}
-    ordered = task == "age2"
+    ordered = task == "age"
     levels = AGE_LEVELS if ordered else RING_LEVELS
     identity = np.eye(levels)
     if ordered:
@@ -374,6 +464,11 @@ def curve_series(activations, labels, task, groups, project, seed):
         local_indices = np.arange(len(indices))
         folds = curve_folds(classes, groups[indices], levels)
         residual_indices = sample_indices(len(indices), 1024, seed)
+        analyze_topology = name == "Answer"
+        if analyze_topology:
+            shuffle_weights, shuffle_fields = centroid_shuffle_weights(
+                classes, [labels[index] for index in indices], task, levels, seed
+            )
         depths = []
         for states in activations:
             points = states[indices].astype(np.float64)
@@ -449,6 +544,10 @@ def curve_series(activations, labels, task, groups, project, seed):
                     ),
                 }
             )
+            if analyze_topology:
+                depths[-1]["topology"] = centroid_topology(
+                    points, centroids, radius, shuffle_weights
+                )
         result[name] = {
             "label": key,
             "prompt_indices": indices.tolist(),
@@ -459,6 +558,14 @@ def curve_series(activations, labels, task, groups, project, seed):
             ],
             "per_depth": depths,
         }
+        if analyze_topology:
+            result[name]["topology"] = {
+                "method": "Vietoris-Rips H1 over F2 in original activation space",
+                "shuffle_count": len(shuffle_weights)
+                if shuffle_weights is not None
+                else 0,
+                "shuffle_strata": shuffle_fields,
+            }
     return result
 
 
@@ -586,7 +693,7 @@ def plot_curves(result, output, task):
     import matplotlib.pyplot as plt
 
     names = result["depth_names"]
-    ordered = task == "age2"
+    ordered = task == "age"
     levels = AGE_LEVELS if ordered else RING_LEVELS
     spacing = (len(AGE_GRID) - 1) // (levels - 1) if ordered else len(PHASE) // levels
     curves = result["ordered_curves" if ordered else "rings"]
@@ -679,6 +786,44 @@ def plot_curves(result, output, task):
     plt.close(figure)
 
 
+def primary_curve(data, task):
+    curves = data.get("ordered_curves" if task == "age" else "rings", {})
+    return curves.get("Answer", {})
+
+
+def plot_centroid_topology(result, output, task):
+    import matplotlib.pyplot as plt
+
+    curve = primary_curve(result, task)
+    if "topology" not in curve:
+        return
+    rows = curve["per_depth"]
+    topology = [row["topology"] for row in rows]
+    figure, (persistence, shape) = plt.subplots(
+        1, 2, figsize=(10, 3.8), layout="constrained"
+    )
+    persistence.plot(
+        [row["longest_h1_over_rms"] for row in topology], ".-", label="Observed"
+    )
+    shuffled = [row["shuffled_h1_over_rms_p95"] for row in topology]
+    if any(value is not None for value in shuffled):
+        persistence.plot(shuffled, "--", label="Shuffled labels, 95th percentile")
+    persistence.set(title="Centroid persistence", ylabel="Longest H1 lifetime / centroid RMS")
+    persistence.legend(fontsize=8)
+    field, title = (
+        ("linearity", "Linearity")
+        if task == "age"
+        else ("first_harmonic_fraction", "First-harmonic fraction")
+    )
+    shape.plot([row[field] for row in rows], ".-")
+    shape.set(title=title, ylabel="Fraction of centroid variance", ylim=(0, 1))
+    for axis in (persistence, shape):
+        depth_ticks(axis, result["depth_names"])
+    figure.suptitle(f"{task} | original-space centroid topology")
+    figure.savefig(output / f"evolution_topology_{task}.png", dpi=150)
+    plt.close(figure)
+
+
 def measure_evolution(states, labels, task, project, seed):
     group_key, groups = prompt_groups(labels)
     curves = curve_series(states, labels, task, groups, project, seed)
@@ -691,10 +836,10 @@ def measure_evolution(states, labels, task, project, seed):
         ),
         "alignment": alignment_series(states, groups, seed),
         "ring_phase": PHASE.tolist(),
-        "rings": {} if task == "age2" else curves,
+        "rings": {} if task == "age" else curves,
         **(
             {"age_grid": AGE_GRID.tolist(), "ordered_curves": curves}
-            if task == "age2"
+            if task == "age"
             else {}
         ),
     }
@@ -707,7 +852,7 @@ def comparison_metadata(task, prompts, labels, run, *, source_prompts=None):
         if source_prompts is None or len(source_prompts) != len(prompts):
             raise ValueError("Comparison requires the original task prompts.")
         comparable_prompts = source_prompts
-    elif task in {"age2", "mod7"}:
+    elif task in {"age", "mod7"}:
         # Raw digit tasks may trim the separator at the tokenizer's answer boundary.
         comparable_prompts = [prompt.rstrip(" ") for prompt in prompts]
     else:
@@ -727,11 +872,11 @@ def comparison_metadata(task, prompts, labels, run, *, source_prompts=None):
         "mod7_trailing_space_trimmed": run.get("mod7_trailing_space_trimmed", False),
         **(
             {
-                "age2_trailing_space_trimmed": run.get(
-                    "age2_trailing_space_trimmed", False
+                "age_trailing_space_trimmed": run.get(
+                    "age_trailing_space_trimmed", False
                 )
             }
-            if task == "age2"
+            if task == "age"
             else {}
         ),
         "model": run["model"],
@@ -787,6 +932,7 @@ def save_evolution(
     plot_evolution(result, output, task)
     if result["rings"] or result.get("ordered_curves"):
         plot_curves(result, output, task)
+        plot_centroid_topology(result, output, task)
 
 
 def load_comparison(paths):
@@ -796,6 +942,9 @@ def load_comparison(paths):
     for path in paths:
         with path.open(encoding="utf-8") as file:
             run = json.load(file)
+        # Existing arithmetic results used the task name age2.
+        if run.get("task") == "age2" and "ordered_curves" in run:
+            run["task"] = "age"
         if "comparison" not in run or "matched_blocks" not in run:
             raise ValueError(
                 f"{path} lacks comparison metrics. Rerun with --match-blocks."
@@ -890,8 +1039,7 @@ def plot_geometry_comparison(runs, output, *, matched):
             lambda data: [row["twonn"] for row in data["geometry"]["per_depth"]],
         ),
     )
-    ordered = task == "age2"
-    curve_key = "Weekday" if task == "days" else "Answer"
+    ordered = task == "age"
     curvature_key = "unit_spread_curvature" if ordered else "unit_radius_curvature"
     shape_panels = (
         *curve_panels(ordered),
@@ -906,10 +1054,10 @@ def plot_geometry_comparison(runs, output, *, matched):
         for axis, (title, values) in zip(axes.flat, panels):
             axis.plot(x, values(data), ".-", label=label)
             axis.set(title=title, xlabel=xlabel)
-        curves = data.get("ordered_curves" if ordered else "rings", {})
-        if curve_key not in curves:
+        curve = primary_curve(data, task)
+        if not curve:
             continue
-        rows = curves[curve_key]["per_depth"]
+        rows = curve["per_depth"]
         for axis, (title, field) in zip(list(axes.flat)[2:], shape_panels):
             axis.set(title=title, xlabel=xlabel)
             if field == curvature_key:
@@ -944,6 +1092,42 @@ def plot_geometry_comparison(runs, output, *, matched):
     view = "executed_blocks" if matched else "relative_depth"
     figure.suptitle(comparison_title(runs[0], xlabel))
     figure.savefig(output / f"{view}.png", dpi=150)
+    plt.close(figure)
+
+
+def plot_topology_comparison(runs, output):
+    import matplotlib.pyplot as plt
+
+    task = runs[0]["task"]
+    if not all(
+        "topology" in primary_curve(data, task)
+        for run in runs
+        for data in (run, run["matched_blocks"])
+    ):
+        return
+    figure, (relative, matched) = plt.subplots(
+        1, 2, figsize=(10, 3.8), layout="constrained", sharey=True
+    )
+    for run in runs:
+        for axis, data in ((relative, run), (matched, run["matched_blocks"])):
+            lifetimes = [
+                row["topology"]["longest_h1_over_rms"]
+                for row in primary_curve(data, task)["per_depth"]
+            ]
+            x = (
+                data["block_counts"]
+                if axis is matched
+                else np.arange(1, len(lifetimes) + 1) / len(lifetimes)
+            )
+            axis.plot(x, lifetimes, ".-", label=comparison_label(run))
+    relative.set(
+        xlabel="Fraction of native analysis depth",
+        ylabel="Longest H1 lifetime / centroid RMS",
+    )
+    matched.set(xlabel="Executed blocks")
+    relative.legend(fontsize=8)
+    figure.suptitle(comparison_title(runs[0], "original-space centroid topology"))
+    figure.savefig(output / "centroid_topology.png", dpi=150)
     plt.close(figure)
 
 
@@ -1023,6 +1207,7 @@ def main(argv=None):
     for matched in (False, True):
         plot_geometry_comparison(runs, output, matched=matched)
     plot_transition_comparison(runs, output)
+    plot_topology_comparison(runs, output)
     print(f"Saved comparison plots to {output}")
 
 

@@ -1,13 +1,12 @@
 """Prompt builders, in-memory depth capture, and PCA plots in one file.
 
-Pattern: https://github.com/goodfire-ai/sae-manifold/blob/main/data.py
+Experiments cover weekday offsets, modulo-seven arithmetic, and age arithmetic.
 Save PNG/GIF plots and PCA coordinates as JSON. Raw activations stay in RAM.
 """
 
 from __future__ import annotations
 
 import argparse
-import colorsys
 import json
 import re
 import shutil
@@ -27,60 +26,10 @@ MODEL_DIRECTORIES = {
 LOOPED_MODELS = {"ouro", "huginn"}
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 CHAT_INSTRUCTIONS = {
-    "age2": "Return exactly one digit, 0-9. No explanation or reasoning.",
-    "cyclic2": "Return exactly one digit, 0-6. No explanation or reasoning.",
+    "age": "Return exactly one digit, 0-9. No explanation or reasoning.",
     "mod7": "Return exactly one digit, 0-6. No explanation or reasoning.",
     "weekdays": "Return only the weekday name. No explanation or reasoning.",
 }
-
-
-def stream_dataset(name, *configs):
-    """Read reference datasets in source order without materializing them on disk."""
-    from datasets import load_dataset
-
-    return load_dataset(
-        name, *configs, split="train", streaming=True, cache_dir=str(HERE / "data")
-    )
-
-
-def build_colors():
-    prompts, labels = [], []
-    for index, row in enumerate(stream_dataset("burkelibbey/colors")):
-        if index % 10:
-            continue
-        code = row["color"]
-        digits = code.lstrip("#")
-        rgb = [int(digits[start : start + 2], 16) / 255 for start in (0, 2, 4)]
-        hue, lightness, saturation = colorsys.rgb_to_hls(*rgb)
-        if not (0.2 <= lightness <= 0.8 and 0.2 <= saturation <= 0.8):
-            continue
-        prompts.append(f"The hex code {code} is for the color")
-        labels.append(
-            {"hex": code, "hue": hue, "lightness": lightness, "saturation": saturation}
-        )
-    return prompts, labels
-
-
-def build_days():
-    """The reference's 7 weekdays by 8 times of day."""
-    times = [
-        "the crack of dawn",
-        "early morning",
-        "late morning",
-        "noon",
-        "afternoon",
-        "evening",
-        "night",
-        "midnight",
-    ]
-    prompts, labels = [], []
-    for day_index, day in enumerate(DAYS):
-        for time_index, time in enumerate(times):
-            prompts.append(f"It's {time} on {day}")
-            labels.append(
-                {"day": day, "day_idx": day_index, "time": time, "time_idx": time_index}
-            )
-    return prompts, labels
 
 
 def build_weekdays():
@@ -144,44 +93,7 @@ def build_weekdays():
     return prompts, labels
 
 
-def build_date():
-    """Every month/day in a non-leap year, in calendar order; no year in prompts."""
-    months = [
-        ("January", 31),
-        ("February", 28),
-        ("March", 31),
-        ("April", 30),
-        ("May", 31),
-        ("June", 30),
-        ("July", 31),
-        ("August", 31),
-        ("September", 30),
-        ("October", 31),
-        ("November", 30),
-        ("December", 31),
-    ]
-    prompts, labels = [], []
-    for month, (month_name, length) in enumerate(months, start=1):
-        for day in range(1, length + 1):
-            prompts.append(f"The date is {month_name} {day}")
-            labels.append(
-                {
-                    "day_of_year": len(prompts),
-                    "month": month,
-                    "month_name": month_name,
-                    "day": day,
-                }
-            )
-    return prompts, labels
-
-
 def build_age():
-    return [f"They are {age} years old. " for age in range(1, 100)], [
-        {"age": float(age)} for age in range(1, 100)
-    ]
-
-
-def build_age2():
     """Cross every single-digit starting age with every single-digit result."""
     prompts, labels = [], []
     for start in range(10):
@@ -224,127 +136,6 @@ def build_age2():
                     }
                 )
     return prompts, labels
-
-
-def build_temperature():
-    values = range(-30, 120)
-    return [f"Today it's {value} degrees Fahrenheit outside" for value in values], [
-        {"fahrenheit": float(value), "celsius": (value - 32) * 5 / 9}
-        for value in values
-    ]
-
-
-def build_geography():
-    prompts, labels = [], []
-    for index, row in enumerate(stream_dataset("jamescalam/world-cities-geo")):
-        if index % 3:
-            continue
-        prompts.append(
-            f"The geographical coordinates latitude {row['latitude']} "
-            f"and longitude {row['longitude']} are in the country of"
-        )
-        labels.append(
-            {
-                key: row[key]
-                for key in ("latitude", "longitude", "country", "region", "continent")
-            }
-        )
-    return prompts, labels
-
-
-def build_years():
-    # Match the reference's actual exclusive endpoint, including its 1999 omission.
-    return [f"The date is {year}" for year in range(1800, 1999)], [
-        {
-            "year": float(year),
-            "decade_digit": float(year % 10),
-            "decade": float((year % 100) // 10),
-        }
-        for year in range(1800, 1999)
-    ]
-
-
-def build_formality():
-    prompts, labels = [], []
-    for row in stream_dataset("osyvokon/pavlick-formality-scores"):
-        text = row["sentence"]
-        if not text or len(text.strip()) < 3:
-            continue
-        prompts.append(text.strip())
-        labels.append({"formality": float(row["avg_score"])})
-        if len(prompts) == 1000:
-            break
-    return prompts, labels
-
-
-def build_hop_task(task, hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
-    """Matched random lookup problems with exactly balanced single-digit answers."""
-    hops = sorted(set(hops))
-    if not hops or min(hops) < 0 or max(hops) > 9:
-        raise ValueError("Hop counts must be between 0 and 9.")
-    if samples_per_hop < 20 or samples_per_hop % 20:
-        raise ValueError("Samples per hop must be a positive multiple of 20.")
-    rng = np.random.default_rng(seed)
-    prompts, labels = [], []
-    relations = ["next"] if task == "pointer_chase" else ["red", "blue"]
-    for graph_id in range(samples_per_hop // 20):
-        tables = {}
-        facts = []
-        for relation in relations:
-            # A 20-cycle avoids a shorter backward route for up to 9 repeats.
-            cycle = rng.permutation(20).tolist()
-            tables[relation] = {
-                node: cycle[(index + 1) % 20] for index, node in enumerate(cycle)
-            }
-            facts.extend(
-                f"{relation}({node}) = {tables[relation][node]}" for node in range(20)
-            )
-        rng.shuffle(facts)
-        operations = rng.choice(relations, size=max(hops)).tolist()
-        context = "\n".join(facts)
-        if task == "relation_chain":
-            context += "\nOperations, left to right: " + (
-                ", ".join(operations) or "none"
-            )
-        for start in range(20):
-            full_path = [start]
-            for operation in operations:
-                full_path.append(tables[operation][full_path[-1]])
-            for count in hops:
-                question = (
-                    f"Start at {start}. Follow next exactly {count} times."
-                    if task == "pointer_chase"
-                    else f"Start at {start}. Apply only the first {count} operations, left to right."
-                )
-                prompts.append(
-                    "Use the lookup rules below on states 0-19. Return only the last "
-                    "digit of the final state (0-9), with no spaces or explanation.\n"
-                    + context
-                    + "\n"
-                    + question
-                    + "\nAnswer:"
-                )
-                labels.append(
-                    {
-                        "answer": full_path[count] % 10,
-                        "final_state": full_path[count],
-                        "start": start,
-                        "hops": count,
-                        "graph_id": graph_id,
-                        "instance": graph_id * 20 + start,
-                        "path": full_path[: count + 1],
-                        "operations": operations[:count],
-                    }
-                )
-    return prompts, labels
-
-
-def build_pointer_chase(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
-    return build_hop_task("pointer_chase", hops, samples_per_hop, seed)
-
-
-def build_relation_chain(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
-    return build_hop_task("relation_chain", hops, samples_per_hop, seed)
 
 
 def build_mod7(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
@@ -396,236 +187,22 @@ def build_mod7(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
     return prompts, labels
 
 
-def build_cyclic_task(hops, samples_per_hop, seed, *, include_reflection):
-    """Show exactly the executed operations on a fixed seven-position ring."""
-    hops = sorted(set(hops))
-    if not hops or min(hops) < 0 or max(hops) > 9:
-        raise ValueError("Hop counts must be between 0 and 9.")
-    if samples_per_hop < 7:
-        raise ValueError("The cyclic task needs at least 7 samples per hop.")
-    rng = np.random.default_rng(seed)
-    prompts, labels = [], []
-    for program_id in range((samples_per_hop + 6) // 7):
-        operation_types = ["forward", "backward"]
-        if include_reflection:
-            operation_types.append("reflect")
-        kinds = rng.choice(operation_types, size=max(hops)).tolist()
-        # Longer programs include every allowed operation type near the start.
-        if len(kinds) >= len(operation_types):
-            kinds[: len(operation_types)] = rng.permutation(operation_types).tolist()
-        operations = []
-        for kind in kinds:
-            if kind == "reflect":
-                operations.append(("Reflect.", None))
-            else:
-                steps = int(rng.integers(1, 7))
-                offset = steps if kind == "forward" else -steps
-                operations.append((f"Rotate {kind} {steps} positions.", offset))
-        for start in range(min(7, samples_per_hop - program_id * 7)):
-            path = [start]
-            for _, offset in operations:
-                path.append((-path[-1] if offset is None else path[-1] + offset) % 7)
-            for count in hops:
-                applied = [text for text, _ in operations[:count]]
-                instructions = (
-                    "\n".join(
-                        f"{index + 1}. {text}" for index, text in enumerate(applied)
-                    )
-                    or "None; stay at the starting position."
-                )
-                reflection_rule = (
-                    "Reflect swaps 1 with 6, 2 with 5, and 3 with 4; 0 stays 0.\n"
-                    if include_reflection
-                    else ""
-                )
-                prompts.append(
-                    "Positions form a ring: 0, 1, 2, 3, 4, 5, 6, then back to 0.\n"
-                    "Forward adds positions; backward subtracts positions, wrapping around the ring.\n"
-                    + reflection_rule
-                    + f"Start at {start}.\nOperations:\n"
-                    + instructions
-                    + "\n"
-                    "Apply the listed operations in order.\n"
-                    "Return only the final position (0-6), with no spaces or explanation.\nAnswer:"
-                )
-                labels.append(
-                    {
-                        "answer": path[count],
-                        "final_state": path[count],
-                        "start": start,
-                        "hops": count,
-                        "program_id": program_id,
-                        "instance": program_id * 7 + start,
-                        "path": path[: count + 1],
-                        "operations": applied,
-                        "backward_rotations": sum(
-                            text.startswith("Rotate backward") for text in applied
-                        ),
-                        "reflections": applied.count("Reflect."),
-                    }
-                )
-    return prompts, labels
-
-
-def build_cyclic(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
-    """Ordered forward/backward rotations and reflections."""
-    return build_cyclic_task(hops, samples_per_hop, seed, include_reflection=True)
-
-
-def build_cyclic2(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
-    """Forward/backward rotations only; no reflection rules or operations."""
-    return build_cyclic_task(hops, samples_per_hop, seed, include_reflection=False)
-
-
-GRID_TOKENS = (
-    "cat",
-    "dog",
-    "sun",
-    "moon",
-    "star",
-    "sky",
-    "sea",
-    "rain",
-    "snow",
-    "wind",
-    "fire",
-    "water",
-    "rock",
-    "tree",
-    "leaf",
-    "grass",
-    "flower",
-    "bird",
-    "fish",
-    "horse",
-    "pig",
-    "fox",
-    "bear",
-    "lion",
-    "wolf",
-)
-GRID_MOVES = {"UP": (-1, 0), "DOWN": (1, 0), "LEFT": (0, -1), "RIGHT": (0, 1)}
-
-
-def build_grid(hops=(1, 2, 4, 8), samples_per_hop=100, seed=42):
-    """Navigate shuffled token boards; balance destination cells within each board.
-
-    Boards are paired across hop counts. Starts and programs are sampled separately
-    for each hop count, conditioned on the destination (not paired trajectories).
-    """
-    hops = sorted(set(hops))
-    if not hops or any(h < 0 or h > 9 for h in hops):
-        raise ValueError("Grid hops must be between 0 and 9.")
-    if samples_per_hop < 25 or samples_per_hop % 25:
-        raise ValueError("Grid samples-per-hop must be a positive multiple of 25.")
-    rng = np.random.default_rng(seed)
-    prompts, labels = [], []
-    directions = list(GRID_MOVES)
-    for board_id in range(samples_per_hop // 25):
-        board = rng.permutation(len(GRID_TOKENS)).reshape(5, 5)
-        board_text = "\n".join(" ".join(GRID_TOKENS[i] for i in row) for row in board)
-        for destination in range(25):
-            goal = divmod(destination, 5)
-            for hop_index, count in enumerate(hops):
-                # Rejection sampling preserves legal random walks conditional on
-                # their endpoint. Clamping makes the transition non-bijective.
-                for _ in range(10000):
-                    start = goal if count == 0 else tuple(rng.integers(0, 5, size=2))
-                    moves = rng.choice(directions, size=count).tolist()
-                    path = [tuple(map(int, start))]
-                    boundary_hits = 0
-                    for move in moves:
-                        dr, dc = GRID_MOVES[move]
-                        row, col = path[-1]
-                        next_cell = (max(0, min(4, row + dr)), max(0, min(4, col + dc)))
-                        boundary_hits += next_cell == path[-1]
-                        path.append(next_cell)
-                    if path[-1] == goal:
-                        break
-                else:
-                    raise RuntimeError(
-                        "Could not sample a grid walk; try another seed."
-                    )
-                answer = int(board[goal])
-                prompts.append(
-                    "Navigate this 5 by 5 grid. Rows and columns are numbered 1 to 5.\n"
-                    "UP decreases the row; DOWN increases it. LEFT decreases the column; "
-                    "RIGHT increases it. If a move leaves the grid, stay in the same cell.\n"
-                    + board_text
-                    + f"\nStart: row {start[0] + 1}, column {start[1] + 1}.\n"
-                    + "Moves: "
-                    + (", ".join(moves) if moves else "none")
-                    + "\nReturn only the word in the final cell.\nAnswer:\n"
-                )
-                labels.append(
-                    {
-                        "answer": answer,
-                        "target_token": GRID_TOKENS[answer],
-                        "final_row": goal[0],
-                        "final_col": goal[1],
-                        "start_row": int(start[0]),
-                        "start_col": int(start[1]),
-                        "final_state": destination,
-                        "hops": count,
-                        "board_id": board_id,
-                        "instance": (board_id * 25 + destination) * len(hops)
-                        + hop_index,
-                        "path": path,
-                        "operations": moves,
-                        "boundary_hits": boundary_hits,
-                    }
-                )
-    return prompts, labels
-
-
-CYCLIC_TASKS = {"cyclic", "cyclic2"}
-SEVEN_STATE_TASKS = CYCLIC_TASKS | {"weekdays", "mod7"}
-FIXED_REASONING_TASKS = {"weekdays", "age2"}
-REASONING_TASKS = {
-    "pointer_chase",
-    "relation_chain",
-    "grid",
-    "age2",
-    *SEVEN_STATE_TASKS,
-}
+FIXED_REASONING_TASKS = {"weekdays", "age"}
 
 
 # Add a builder returning (prompts, label dictionaries), then register it here.
 EXPERIMENTS = {
-    "colors": (build_colors, "hue"),
-    "age": (build_age, "age"),
-    "age2": (build_age2, "answer"),
-    "temperature": (build_temperature, "fahrenheit"),
-    "geography": (build_geography, "continent"),
-    "days": (build_days, "day_idx"),
     "weekdays": (build_weekdays, "day_idx"),
-    "date": (build_date, "day_of_year"),
-    "years": (build_years, "year"),
-    "formality": (build_formality, "formality"),
-    "pointer_chase": (build_pointer_chase, "answer"),
-    "relation_chain": (build_relation_chain, "answer"),
-    "cyclic": (build_cyclic, "answer"),
-    "cyclic2": (build_cyclic2, "answer"),
     "mod7": (build_mod7, "answer"),
-    "grid": (build_grid, "final_row"),
+    "age": (build_age, "answer"),
 }
 
 
-# Primary colors remain first; additional views reuse the very same projection.
+# Primary colors remain first; additional views reuse the same projection.
 PLOT_FEATURES = {
-    "age2": ["answer", "start", "offset", "direction"],
-    "colors": ["hue", "lightness", "saturation"],
-    "geography": ["latitude", "longitude", "continent"],
-    "days": ["day_idx", "time_idx"],
     "weekdays": ["day_idx", "start_day_idx", "offset", "direction"],
-    "date": ["day_of_year", "month", "day"],
-    "years": ["year", "decade", "decade_digit"],
-    "pointer_chase": ["answer", "final_state", "start", "hops"],
-    "relation_chain": ["answer", "final_state", "start", "hops"],
-    "cyclic": ["answer", "start", "hops"],
-    "cyclic2": ["answer", "start", "hops"],
     "mod7": ["answer", "start", "hops", "raw_result"],
-    "grid": ["final_row", "final_col", "start_row", "start_col", "hops"],
+    "age": ["answer", "start", "offset", "direction"],
 }
 
 
@@ -678,12 +255,6 @@ def spaced_digit_answers(
         )
 
 
-def mod7_answer_tokens(tokenizer, prompts, labels, *, chat_template=False):
-    return spaced_digit_answers(
-        tokenizer, prompts, labels, answer_count=7, chat_template=chat_template
-    )
-
-
 def format_prompts(name, prompts, tokenizer, *, chat_template=False):
     """Leave prompts raw by default; explicitly opt in to chat formatting."""
     if not chat_template:
@@ -709,7 +280,7 @@ def format_prompts(name, prompts, tokenizer, *, chat_template=False):
 
 def append_gold_answers(name, prompts, labels, *, chat_template):
     """Put the gold answer at the end of the raw or rendered chat prompt."""
-    vocabulary = DAYS if name == "weekdays" else GRID_TOKENS if name == "grid" else None
+    vocabulary = DAYS if name == "weekdays" else None
     completed = []
     for prompt, row in zip(prompts, labels, strict=True):
         answer = row["answer"]
@@ -1488,7 +1059,7 @@ def summarize_loop_readouts(
     cluster_key = next(
         (
             key
-            for key in ("pair_id", "program_id", "graph_id", "board_id")
+            for key in ("pair_id", "program_id")
             if key in labels[0]
         ),
         None,
@@ -1931,7 +1502,6 @@ def plot(
             run_title,
             variance_text,
             mean_label=label,
-            draw_means=name != "grid",
             animate_depth=feature == label,
         )
 
@@ -1981,7 +1551,6 @@ def plot(
             run_title,
             mds_text,
             mean_label=label,
-            draw_means=name != "grid",
             animate_depth=False,
             axis_prefix="Shared MDS",
         )
@@ -2029,52 +1598,38 @@ def plot(
         summaries = evaluation["by_hops"]
         hops = [row["hops"] for row in summaries]
         figure, axis = plt.subplots(figsize=(8 if name == "weekdays" else 7, 4))
-        if name in {"weekdays", "mod7", "age2"}:
-            bar_groups = summaries
-            tick_labels = [str(count) for count in hops]
-            if name == "weekdays":
-                bar_groups = [evaluation["overall"], *summaries]
-                tick_labels.insert(0, "All")
-            elif name == "age2":
-                bar_groups = [evaluation["overall"], *evaluation["by_direction"]]
-                tick_labels = [
-                    "All",
-                    *(row["direction"].title() for row in evaluation["by_direction"]),
-                ]
-            positions = np.arange(len(bar_groups))
-            width = 0.36
-            for shift, metric, label_key in (
-                (-width / 2, "accuracy", "accuracy_label"),
-                (width / 2, "choice_accuracy", "choice_label"),
-            ):
-                axis.bar(
-                    positions + shift,
-                    [row[metric] for row in bar_groups],
-                    width,
-                    label=evaluation[label_key],
-                )
-            axis.set(
-                xlabel="Offset in days (before and after pooled)"
-                if name == "weekdays"
-                else "Time direction"
-                if name == "age2"
-                else "Number of operations",
-                xticks=positions,
-                xticklabels=tick_labels,
+        bar_groups = summaries
+        tick_labels = [str(count) for count in hops]
+        if name == "weekdays":
+            bar_groups = [evaluation["overall"], *summaries]
+            tick_labels.insert(0, "All")
+        elif name == "age":
+            bar_groups = [evaluation["overall"], *evaluation["by_direction"]]
+            tick_labels = [
+                "All",
+                *(row["direction"].title() for row in evaluation["by_direction"]),
+            ]
+        positions = np.arange(len(bar_groups))
+        width = 0.36
+        for shift, metric, label_key in (
+            (-width / 2, "accuracy", "accuracy_label"),
+            (width / 2, "choice_accuracy", "choice_label"),
+        ):
+            axis.bar(
+                positions + shift,
+                [row[metric] for row in bar_groups],
+                width,
+                label=evaluation[label_key],
             )
-        else:
-            axis.plot(
-                hops,
-                [row["accuracy"] for row in summaries],
-                "o-",
-                label="Unrestricted next token",
-            )
-            axis.plot(
-                hops,
-                [row["choice_accuracy"] for row in summaries],
-                "o--",
-                label="Valid-answer choice",
-            )
+        axis.set(
+            xlabel="Offset in days (before and after pooled)"
+            if name == "weekdays"
+            else "Time direction"
+            if name == "age"
+            else "Number of operations",
+            xticks=positions,
+            xticklabels=tick_labels,
+        )
         axis.axhline(
             evaluation["choice_chance"],
             color="0.5",
@@ -2093,7 +1648,7 @@ def plot(
                 markersize=10,
                 label="Copy starting weekday",
             )
-        elif name == "age2":
+        elif name == "age":
             axis.plot(
                 positions,
                 [
@@ -2109,8 +1664,6 @@ def plot(
                 label="Copy starting age",
             )
         axis.set(ylabel="Accuracy", ylim=(0, 1.05), title=run_title)
-        if name not in {"weekdays", "mod7", "age2"}:
-            axis.set(xlabel="Required hops", xticks=hops)
         axis.legend(fontsize=8)
         figure.tight_layout()
         figure.savefig(output / f"accuracy_{name}.png", dpi=160)
@@ -2222,13 +1775,13 @@ def main(argv=None):
         nargs="+",
         type=int,
         default=[1, 2, 4, 8],
-        help="Required hops for configurable reasoning tasks; 0-9. Zero is a direct-answer control. Weekdays and age2 use fixed datasets.",
+        help="Number of mod7 operations (0-9). Weekdays and age use fixed datasets.",
     )
     parser.add_argument(
         "--samples-per-hop",
         type=int,
         default=100,
-        help="Examples per hop (default 100). Lookup tasks: multiple of 20; cyclic/mod7 tasks: at least 7, preferably a multiple of 7. Weekdays and age2 ignore this option.",
+        help="Mod7 examples per operation count (at least 7, default 100). Weekdays and age use fixed datasets.",
     )
     parser.add_argument(
         "--plot-features",
@@ -2315,37 +1868,26 @@ def main(argv=None):
     if not root.is_relative_to(HERE):
         parser.error("All outputs must stay within the manifolds directory.")
     names = (
-        [
-            name
-            for name in EXPERIMENTS
-            if not args.with_answer or name in REASONING_TASKS
-        ]
+        list(EXPERIMENTS)
         if "all" in args.manifold
         else list(dict.fromkeys(args.manifold))
     )
     jobs = []
     for name in names:
-        if args.with_answer and name not in REASONING_TASKS:
-            parser.error(
-                f"--with-answer requires a reasoning task with gold answers. Got {name}."
-            )
         try:
             task_output_directory(root, name)
         except ValueError as error:
             parser.error(str(error))
         print(f"Preparing {name} prompts...", flush=True)
         builder = EXPERIMENTS[name][0]
-        if name in REASONING_TASKS:
-            try:
-                prompts, labels = (
-                    builder()
-                    if name in FIXED_REASONING_TASKS
-                    else builder(args.hops, args.samples_per_hop, args.seed)
-                )
-            except ValueError as error:
-                parser.error(f"{name}: {error}")
-        else:
-            prompts, labels = builder()
+        try:
+            prompts, labels = (
+                builder()
+                if name in FIXED_REASONING_TASKS
+                else builder(args.hops, args.samples_per_hop, args.seed)
+            )
+        except ValueError as error:
+            parser.error(f"{name}: {error}")
         label = args.label or EXPERIMENTS[name][1]
         if (
             not prompts
@@ -2424,38 +1966,24 @@ def main(argv=None):
         )
         job_run = dict(run)
         job_run["prompt_format"] = "chat_template" if args.chat_template else "raw"
-        if name in REASONING_TASKS:
-            hop_counts = sorted({row["hops"] for row in labels})
-            job_run["reasoning"] = {
-                "hops": hop_counts,
-                "samples_per_hop": len(labels) // len(hop_counts)
-                if name == "weekdays"
-                else None
-                if name == "age2"
-                else args.samples_per_hop,
-                "seed": args.seed,
-                "state_count": 25
-                if name == "grid"
-                else 7
-                if name in SEVEN_STATE_TASKS
-                else 10
-                if name == "age2"
-                else 20,
-                "answer_rule": (
-                    "word at final cell"
-                    if name == "grid"
-                    else "weekday at (start_day_idx + offset) % 7"
-                    if name == "weekdays"
-                    else "(start + signed operands) % 7"
-                    if name == "mod7"
-                    else "start + signed offset"
-                    if name == "age2"
-                    else "final_state"
-                    if name in SEVEN_STATE_TASKS
-                    else "final_state % 10"
-                ),
-                "model_seed_rule": "seed + instance",
-            }
+        hop_counts = sorted({row["hops"] for row in labels})
+        answer_rules = {
+            "weekdays": "weekday at (start_day_idx + offset) % 7",
+            "mod7": "(start + signed operands) % 7",
+            "age": "start + signed offset",
+        }
+        job_run["reasoning"] = {
+            "hops": hop_counts,
+            "samples_per_hop": len(labels) // len(hop_counts)
+            if name == "weekdays"
+            else None
+            if name == "age"
+            else args.samples_per_hop,
+            "seed": args.seed,
+            "state_count": 10 if name == "age" else 7,
+            "answer_rule": answer_rules[name],
+            "model_seed_rule": "seed + instance",
+        }
         print(f"\n{name}: {len(prompts)} prompts; {len(depth_names)} captured depths")
         if args.with_answer:
             prompts = append_gold_answers(
@@ -2464,7 +1992,7 @@ def main(argv=None):
             answer_ids = None
         elif name == "weekdays":
             answer_ids = weekday_start_tokens(tokenizer)
-        elif name in {"mod7", "age2"}:
+        else:
             original_prompts = prompts
             prompts, answer_ids = spaced_digit_answers(
                 tokenizer,
@@ -2474,18 +2002,6 @@ def main(argv=None):
                 chat_template=args.chat_template,
             )
             job_run[f"{name}_trailing_space_trimmed"] = prompts != original_prompts
-        else:
-            answer_ids = (
-                single_token_answers(
-                    tokenizer,
-                    prompts,
-                    labels,
-                    answer_count=7 if name in SEVEN_STATE_TASKS else 10,
-                    answer_texts=(GRID_TOKENS if name == "grid" else None),
-                )
-                if recurrent_model and name in REASONING_TASKS
-                else None
-            )
         if answer_ids is not None and name != "weekdays":
             answer_ids = single_token_answer_variants(tokenizer, answer_ids)
         captured, predictions = extract(
@@ -2496,9 +2012,7 @@ def main(argv=None):
             observed_blocks,
             observed_names,
             answer_ids,
-            instance_ids=[row["instance"] for row in labels]
-            if name in REASONING_TASKS
-            else None,
+            instance_ids=[row["instance"] for row in labels],
             score_weekday_words=name == "weekdays" and not args.with_answer,
             capture_indices=capture_indices,
             prelude=prelude,
@@ -2517,7 +2031,7 @@ def main(argv=None):
                 tokenizer,
                 group_by_hops=name not in FIXED_REASONING_TASKS,
                 weekday_words=name == "weekdays",
-                group_by_direction=name == "age2",
+                group_by_direction=name == "age",
             )
             if answer_ids is not None
             else None
