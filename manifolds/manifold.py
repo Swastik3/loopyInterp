@@ -33,7 +33,7 @@ CHAT_INSTRUCTIONS = {
 
 
 def build_weekdays():
-    """Use the same eight phrasings for every start, offset, and direction."""
+    """Use eight sentence completions per start, offset, and direction."""
     numbers = ["zero", "one", "two", "three", "four", "five", "six", "seven"]
     prompts, labels = [], []
     for start, day in enumerate(DAYS):
@@ -41,7 +41,7 @@ def build_weekdays():
             (("before", -1), ("after", 1))
         ):
             relative = "earlier" if sign < 0 else "later"
-            synonym = "prior to" if sign < 0 else "post"
+            synonym = "prior to" if sign < 0 else "following"
             movement = "backward" if sign < 0 else "forward"
             for count in range(8):
                 answer = (start + sign * count) % len(DAYS)
@@ -49,24 +49,27 @@ def build_weekdays():
                 spelled = numbers[count].capitalize()
                 variants = (
                     ("completion", f"{count} {unit} {direction} {day} is"),
-                    ("spelled_offset", f"{spelled} {unit} {direction} {day} is:"),
-                    ("whats_question", f"What's {count} {unit} {direction} {day}?"),
+                    ("spelled_offset", f"{spelled} {unit} {direction} {day} is"),
                     (
-                        "weekday_question",
-                        f"Which weekday is {count} {unit} {direction} {day}?",
+                        "calendar_completion",
+                        f"In the calendar, {count} {unit} {direction} {day} is",
+                    ),
+                    (
+                        "weekday_completion",
+                        f"The weekday {count} {unit} {direction} {day} is",
                     ),
                     ("synonym", f"{count} {unit} {synonym} {day} is"),
                     (
                         "anchor_first",
-                        f"Start on {day}. {spelled} {unit} {relative} is:",
+                        f"Starting from {day}, the weekday {numbers[count]} {unit} {relative} is",
                     ),
                     (
-                        "suppose_today",
-                        f"Suppose today is {day}. What day is it {count} {unit} {relative}?",
+                        "today_completion",
+                        f"Today is {day}. {spelled} {unit} {relative}, the weekday is",
                     ),
                     (
                         "directional_move",
-                        f"From {day}, move {movement} {count} {unit}. The resulting weekday is",
+                        f"After moving {movement} {count} {unit} from {day}, the weekday is",
                     ),
                 )
                 for template, prompt in variants:
@@ -94,7 +97,7 @@ def build_weekdays():
 
 
 def build_age():
-    """Cross every single-digit starting age with every single-digit result."""
+    """Cross single-digit starts and results using four sentence completions."""
     prompts, labels = [], []
     for start in range(10):
         current = f"{start} {'year' if start == 1 else 'years'} old"
@@ -106,11 +109,11 @@ def build_age():
             if offset < 0:
                 completion = f"{duration} ago, I was"
                 when = f"{duration} earlier"
-                question = f"How old was I {duration} ago?"
+                tense = "was"
             else:
                 completion = f"In {duration}, I will be"
                 when = f"{duration} later"
-                question = f"How old will I be in {duration}?"
+                tense = "will be"
             variants = (
                 ("completion", f"I am {current}. {completion} "),
                 ("age_at_time", f"My age now is {start}. My age {when} is "),
@@ -118,7 +121,10 @@ def build_age():
                     "years_old",
                     f"I am {start}. {when.capitalize()}, my age in years is ",
                 ),
-                ("question", f"I am {current}. {question} Answer: "),
+                (
+                    "age_then",
+                    f"At present, I am {current}. {when.capitalize()}, I {tense} ",
+                ),
             )
             pair_id = start * 10 + answer
             for template, prompt in variants:

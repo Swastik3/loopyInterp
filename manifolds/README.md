@@ -44,6 +44,8 @@ Omitting `--manifold`, or selecting `all`, runs all three tasks. Defaults are Ou
 
 Raw prompts are the default. `--chat-template` applies the tokenizer's system/user template and assistant generation header. `--with-answer` appends the gold answer and captures its last input token for geometry. To score predictions, omit `--with-answer` and use an output such as `--output manifolds/results_chat --chat-template`.
 
+All task prompts are unfinished statements or equations whose next continuation is the answer. For example: `Three days after Monday is`, `(5+5-2) mod 7 = `, and `I am 5 years old. In 3 years, I will be `. Weekday and age variants use sentence completions rather than questions or `Answer:` cues. Chat formatting remains optional; prompt wording does not guarantee a valid next token. Rerun every model being compared after changing prompt templates so their ordered examples match.
+
 Weekdays and age use fixed datasets and ignore `--hops` and `--samples-per-hop`. Weekday offsets wrap modulo seven. Age uses signed offsets from −9 to 9 with answer ages 0–9. Both include zero offsets and aggregate readouts over prompts.
 
 Mod7 shows exactly the requested number of additions/subtractions, with starts 0–6 and operands 1–6. `(5+5-2) mod 7 = ` expects `1`. Defaults are `--hops 1 2 4 8 --samples-per-hop 100 --seed 42`. Counts can be 0–9 and require at least seven samples each. Multiples of seven give balanced residues. Programs and starts are paired across counts. Readouts are grouped by count.
