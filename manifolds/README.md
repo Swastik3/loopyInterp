@@ -90,3 +90,34 @@ The viewer manually exports self-contained HTML beside the JSON. Rotate, zoom, c
 ## GPU memory
 
 Qwen3-4B-Base uses about 8 GB for BF16/FP16 weights, plus inference memory depending on input length. Use `--dtype float16` when BF16 is unavailable. For larger standard models across GPUs, install Accelerate and use `--device cuda --device-map auto`. Inference handles one prompt at a time without KV caching.
+
+## Shared weekday / mod-7 manifold (`cross_manifold.py`)
+
+Asks whether weekday arithmetic and mod-7 arithmetic use the same cyclic manifold.
+`capture` (GPU) saves last-token residuals for weekdays, mod7 (105 per operation count,
+so residues are balanced) and age at every 4th executed block of Ouro (48 of 192 at four
+loops) or every Qwen layer. It does this at two positions: `prompt` (the token before the answer)
+and `answer` (the appended gold answer token). `analyze` (CPU) works on the 7 answer
+centroids of each task at every depth:
+
+- **Subspace overlap**: mean cos² of principal angles between the top-k centroid PCA
+  subspaces (k = 2 ring plane, 3, 6 = full span), against label-shuffled mod7 centroids
+  and the age task.
+- **Variance captured**: share of one task's centroid variance inside the other's basis.
+- **Cyclic alignment**: in the weekday basis, the best map weekday k ↔ residue
+  (r·k + s) mod 7 (r = −1 is a reflection) by mean cosine. Its p-value is exact: the
+  best-of-14 score is compared against all 360 relabeling cosets. Also reported in the
+  mod7 basis and in the full space, and split by operation count.
+- **Shape similarity**: distance-matrix correlation under the best map, which ignores
+  position and subspace.
+
+```bash
+bash manifolds/run_pod.sh            # RunPod: download, capture Ouro + Qwen, analyze
+python manifolds/cross_manifold.py analyze --correct-only   # prompt position only
+```
+
+Outputs go to `manifolds/results_cross/<model>/<position>/analysis/`. This holds `summary.png`
+(all metrics vs depth), `shared_blockNNN.png` (both rings in each task's PCA basis,
+with matched pairs dashed), `cosine_blockNNN.png`, `shared_basis.html` (rotatable, with a
+depth slider) and `summary.json`. `results_cross/comparison.png` overlays all conditions by
+relative depth. Activations (`*_acts.npy`, about 1.5 GB in total) stay beside them for re-analysis.
