@@ -90,3 +90,71 @@ The viewer manually exports self-contained HTML beside the JSON. Rotate, zoom, c
 ## GPU memory
 
 Qwen3-4B-Base uses about 8 GB for BF16/FP16 weights, plus inference memory depending on input length. Use `--dtype float16` when BF16 is unavailable. For larger standard models across GPUs, install Accelerate and use `--device cuda --device-map auto`. Inference handles one prompt at a time without KV caching.
+
+## Manifold steering
+
+`steer.py` tests whether the answer manifold is causal, following Wurgaft et al. (2026), "Manifold Steering Reveals the Shared Geometry of Neural Network Representation and Behavior". At a chosen executed block, the last prompt token's residual is moved along the answer manifold from one answer to another. The answer distribution is recorded along the way.
+
+**Manifold fit.** One fit per site. Fit PCA (64 dimensions) on all prompts' last-token activations, take one centroid per answer, and fit a cubic spline through the centroids. The spline is periodic for weekdays and mod7, natural for age.
+
+**Steering modes.** `off(h)` is the part of `h` outside the PCA subspace.
+
+| Mode | New activation |
+| --- | --- |
+| `manifold_sub` | `off(h) + mu + V^T s(u(t))`, moving along the spline (shorter arc on rings) |
+| `linear_sub` | `off(h) + mu + V^T ((1-t) z0 + t z1)`, the straight line in the same subspace |
+| `linear_full` | `(1-t) c0 + t c1`, the paper's baseline, replacing the whole activation |
+
+**Parts.** A site is the last shared block of a loop.
+
+| Part | What it does |
+| --- | --- |
+| `single` | Steer one loop with that loop's own fit. Adds the `--match-blocks` grid if given. |
+| `all_loops` | Steer every loop at the same `t`, each loop with its own fit. |
+| `cross` | Fit at loop k, apply at loop k' (k ≠ k'). The diagonal comes from `single`. |
+
+Standard models run `single` only, at every fourth layer.
+
+**Defaults** follow the paper: 50 answer pairs (all 42 for 7-class tasks), 16 base prompts, 50 waypoints and 64 PCA dimensions.
+- Ouro steers loops 1–4, and runs the cross grid over all four.
+- Huginn steers loops 1, 2, 4, 8, 16, 24 and 32. Its cross grid uses loops 1, 8, 16, 24 and 32.
+
+**Stages.**
+
+```bash
+python manifolds/steer.py capture --model ouro --task weekdays age   # activations + unsteered outputs
+python manifolds/steer.py steer   --model ouro --task weekdays --shard 0/4
+python manifolds/steer.py report  --model ouro --task weekdays age
+python manifolds/steer.py run     --model ouro --task weekdays        # all three in one process
+```
+
+Each run writes to `manifolds/results_steer/<model>/<task>/`:
+
+| File | Contents |
+| --- | --- |
+| `activations.npy` | float16 `[executions, prompts, hidden]`, the last prompt token after every executed block of every loop (Huginn's prelude included) |
+| `natural_probs.npy` | Unsteered answer distribution (classes + other) per prompt |
+| `meta.json` | Prompts, labels, execution names, answer tokens |
+| `steer_*.npz` | Per shard: probabilities `[units, pairs, modes, waypoints, classes + other]` and the plan |
+| `summary.json` | Metrics per configuration and mode |
+| `steer_by_site.png`, `trajectories_*.png`, `cross_loop.png` | Plots |
+
+The capture is reused when prompts, loops and dtype match. Pass `--recapture` to force a new one.
+
+**Metrics.** All are computed on the output averaged over base prompts.
+
+| Metric | Meaning |
+| --- | --- |
+| Energy | Bhattacharyya distance from the output to the behavior manifold, integrated over `t`. The behavior manifold is a spline through the square roots of the answer-centroid output distributions. Lower is more natural. |
+| Visitation | Fraction of intermediate answers on the path that become the top answer at some `t` |
+| Endpoint | Top answer at `t=0` and `t=1` matches the start and end answers |
+| `p(other)` | Probability mass outside the answer tokens |
+| Isometry (per site) | Pearson r between pairwise centroid distances in activations and in behavior, along the curve (geodesic) or straight-line |
+
+**All GPUs (RunPod).** `steer_launch.py` captures each (model, task) and splits steering into shards. A queue hands the shards to free GPUs, then the reports are written on the CPU. Logs go to `results_steer/logs/`.
+
+```bash
+bash download_models.sh /workspace/models
+python manifolds/steer_launch.py --models-root /workspace/models            # all models, all tasks
+python manifolds/steer_launch.py --models ouro --tasks weekdays -- --waypoints 25
+```
