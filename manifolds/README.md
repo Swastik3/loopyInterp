@@ -121,3 +121,18 @@ Outputs go to `manifolds/results_cross/<model>/<position>/analysis/`. This holds
 with matched pairs dashed), `cosine_blockNNN.png`, `shared_basis.html` (rotatable, with a
 depth slider) and `summary.json`. `results_cross/comparison.png` overlays all conditions by
 relative depth. Activations (`*_acts.npy`, about 1.5 GB in total) stay beside them for re-analysis.
+
+**3D viewer (`cross_viewer.py`).** Like `viewer.py`, but both tasks share one 3D basis and
+every condition is in one offline page. `extract` (needs the activations) fits three bases
+per depth (weekday centroid PCs, mod7 centroid PCs, joint PCs of both scale-matched rings),
+projects every prompt and saves a small `analysis/view_points.json`. `render` rebuilds
+`results_cross/viewer.html` from those JSON files, with no activations needed. In the page
+you can switch condition, basis and depth (with Play), and color by cycle position under the
+best map, own label, task, hops or correctness. You can also toggle prompts, centroid rings,
+matched pairs, ring-size equalizing and correct-only. Each task is centered on its own
+centroid mean.
+
+```bash
+python manifolds/cross_viewer.py extract   # where the *_acts.npy are (run_pod.sh does this)
+python manifolds/cross_viewer.py render    # anywhere, from view_points.json
+```

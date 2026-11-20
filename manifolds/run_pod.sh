@@ -45,4 +45,5 @@ esac
 
 python manifolds/cross_manifold.py analyze
 python manifolds/cross_manifold.py analyze --correct-only --only ouro/prompt standard/prompt
-echo "Results: $(pwd)/manifolds/results_cross  (activations *.npy are large; pull only analysis*/ and comparison.png)"
+python manifolds/cross_viewer.py extract
+echo "Results: $(pwd)/manifolds/results_cross  (activations *.npy are large; pull only analysis*/, comparison*.png and viewer.html)"
