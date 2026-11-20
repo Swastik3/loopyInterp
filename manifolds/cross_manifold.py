@@ -654,7 +654,7 @@ def plot_html(rows, data, meta, out, max_points=300):
     figure.write_html(out / "shared_basis.html", include_plotlyjs="cdn")
 
 
-def plot_comparison(summaries, output):
+def plot_comparison(summaries, output, name="comparison.png"):
     import matplotlib
 
     matplotlib.use("Agg")
@@ -680,7 +680,7 @@ def plot_comparison(summaries, output):
         ax.set_xlabel("relative depth (executed blocks / total)")
         ax.legend(fontsize=7)
     fig.tight_layout()
-    fig.savefig(output / "comparison.png", dpi=140)
+    fig.savefig(output / name, dpi=140)
     plt.close(fig)
 
 
@@ -692,9 +692,10 @@ def analyze(args):
     if not directories:
         raise SystemExit(f"No captured conditions under {root}. Run capture first.")
     summaries = [analyze_condition(d, args) for d in directories]
-    plot_comparison(summaries, root)
+    suffix = "_correct" if args.correct_only else ""
+    plot_comparison(summaries, root, f"comparison{suffix}.png")
     print(f"\nPlots: {root}/<model>/<position>/analysis{'_correct' if args.correct_only else ''}/ "
-          f"and {root}/comparison.png")
+          f"and {root}/comparison{suffix}.png")
 
 
 def main(argv=None):
