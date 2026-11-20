@@ -142,7 +142,7 @@ def render(root, only, html):
 
         plotly_tag = f"<script>{get_plotlyjs()}</script>"
     except ImportError:
-        plotly_tag = '<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>'
+        plotly_tag = '<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>'
     data = json.dumps(views, separators=(",", ":")).replace("<", "\\u003c")
     names = {"ouro": "Ouro-2.6B (4 loops)", "standard": "Qwen3-4B-Base"}
     options = "".join(
