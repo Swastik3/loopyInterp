@@ -684,6 +684,126 @@ def plot_comparison(summaries, output, name="comparison.png"):
     plt.close(fig)
 
 
+# --------------------------------------------------------------------------- split-half ceiling
+
+
+def half_mask(y, rng):
+    """Random half of each class (stratified), as a boolean mask."""
+    mask = np.zeros(len(y), bool)
+    for k in np.unique(y):
+        idx = rng.permutation(np.flatnonzero(y == k))
+        mask[idx[: len(idx) // 2]] = True
+    return mask
+
+
+def split_half_depth(data, d, splits, rng):
+    """Within-task vs cross-task agreement with both tasks at half their prompts.
+
+    Each split halves weekdays and mod7 (stratified by answer). From each half we take
+    centered centroids and their top-k PCA basis, then score:
+      weekday ceiling  weekday half B in weekday half A's basis (and B->A, averaged)
+      mod7 ceiling     the same for mod7
+      cross            mod7 half in a weekday half's basis, and the reverse
+    All four use the same number of prompts, so centroid noise is matched: if both tasks
+    used one manifold, cross would reach the ceilings.
+    """
+    Xw, yw, _ = depth_points(data, "weekdays", d)
+    Xm, ym, _ = depth_points(data, "mod7", d)
+    keys = [f"{m}_{k}" for k in KS for m in
+            ("cap_ww", "cap_mm", "cap_m_in_w", "cap_w_in_m", "ovl_ww", "ovl_mm", "ovl_wm")]
+    acc = {key: [] for key in keys}
+    for _ in range(splits):
+        halves = []
+        for X, y in ((Xw, yw), (Xm, ym)):
+            a = half_mask(y, rng)
+            A, B = class_means(X[a], y[a], N), class_means(X[~a], y[~a], N)
+            if A is None or B is None:
+                return None
+            halves.append((centered(A), centered(B)))
+        (WA, WB), (MA, MB) = halves
+        for k in KS:
+            U = {name: basis(C, k) for name, C in (("WA", WA), ("WB", WB), ("MA", MA), ("MB", MB))}
+            acc[f"cap_ww_{k}"].append((captured(WB, U["WA"]) + captured(WA, U["WB"])) / 2)
+            acc[f"cap_mm_{k}"].append((captured(MB, U["MA"]) + captured(MA, U["MB"])) / 2)
+            acc[f"cap_m_in_w_{k}"].append((captured(MB, U["WA"]) + captured(MA, U["WB"])) / 2)
+            acc[f"cap_w_in_m_{k}"].append((captured(WB, U["MA"]) + captured(WA, U["MB"])) / 2)
+            acc[f"ovl_ww_{k}"].append(overlap(U["WA"], U["WB"]))
+            acc[f"ovl_mm_{k}"].append(overlap(U["MA"], U["MB"]))
+            acc[f"ovl_wm_{k}"].append((overlap(U["WA"], U["MB"]) + overlap(U["WB"], U["MA"])) / 2)
+    return {key: [float(np.mean(v)), float(np.std(v))] for key, v in acc.items()}
+
+
+def split_half(args):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    root = args.output.resolve()
+    directories = sorted(p.parent for p in root.glob("*/*/weekdays_acts.npy"))
+    if args.only:
+        directories = [d for d in directories if f"{d.parent.name}/{d.name}" in args.only]
+    if not directories:
+        raise SystemExit(f"No activations under {root}. Run capture first.")
+    suffix = "_correct" if args.correct_only else ""
+    results = []
+    for directory in directories:
+        meta, data = load_condition(directory, args.correct_only)
+        rng = np.random.default_rng(args.seed)
+        rows = []
+        for d, name in enumerate(meta["depth_names"]):
+            row = split_half_depth(data, d, args.splits, rng)
+            if row is None:
+                print(f"  {name}: skipped (a class has too few prompts for two halves)")
+                continue
+            row.update(depth=d, name=name, block=meta["block_numbers"][d])
+            rows.append(row)
+        if not rows:
+            print(f"{directory}: nothing to report")
+            continue
+        out = directory / f"analysis{suffix}"
+        out.mkdir(exist_ok=True)
+        (out / "split_half.json").write_text(json.dumps({"meta": meta, "splits": args.splits, "depths": rows}, indent=1))
+        results.append((meta, rows))
+        print(f"\n== {meta['model']} / {meta['position']}{' (correct only)' if args.correct_only else ''}: "
+              f"captured k=6 (mean of {args.splits} splits) ==")
+        print(f"{'depth':<20}{'wk ceil':>8}{'m7 ceil':>8}{'m7 in wk':>9}{'wk in m7':>9}{'ratio':>7}   ovl2 ww/mm/wm")
+        stride = max(1, len(rows) // 12)
+        for r in rows[::stride] + ([rows[-1]] if (len(rows) - 1) % stride else []):
+            ceiling = min(r["cap_ww_6"][0], r["cap_mm_6"][0])
+            print(f"{r['name']:<20}{r['cap_ww_6'][0]:>8.3f}{r['cap_mm_6'][0]:>8.3f}{r['cap_m_in_w_6'][0]:>9.3f}"
+                  f"{r['cap_w_in_m_6'][0]:>9.3f}{r['cap_m_in_w_6'][0] / ceiling:>7.2f}   "
+                  f"{r['ovl_ww_2'][0]:.2f}/{r['ovl_mm_2'][0]:.2f}/{r['ovl_wm_2'][0]:.2f}")
+    if not results:
+        return
+    fig, axes = plt.subplots(2, len(results), figsize=(4.8 * len(results), 8), squeeze=False)
+    for col, (meta, rows) in enumerate(results):
+        x = [r["block"] for r in rows]
+        for row_i, (prefix, k, ylabel) in enumerate((("cap", 6, "variance captured, k=6"), ("ovl", 2, "plane overlap, k=2"))):
+            ax = axes[row_i, col]
+            series = ((f"{prefix}_ww_{k}", "weekday split-half (ceiling)", "C1", "-"),
+                      (f"{prefix}_mm_{k}", "mod7 split-half (ceiling)", "C0", "-"),
+                      (f"{prefix}_m_in_w_{k}" if prefix == "cap" else f"ovl_wm_{k}",
+                       "mod7 in weekday basis" if prefix == "cap" else "weekday vs mod7", "k", "--"))
+            if prefix == "cap":
+                series += ((f"cap_w_in_m_{k}", "weekday in mod7 basis", "0.5", ":"),)
+            for key, label, color, style in series:
+                m = np.array([r[key][0] for r in rows]); sd = np.array([r[key][1] for r in rows])
+                ax.plot(x, m, style, c=color, label=label)
+                ax.fill_between(x, m - sd, m + sd, color=color, alpha=0.15, lw=0)
+            ax.set_ylim(0, 1.02)
+            ax.set_xlabel("executed block")
+            ax.set_ylabel(ylabel)
+            if row_i == 0:
+                ax.set_title(f"{meta['model']} / {meta['position']}{' (correct)' if args.correct_only else ''}")
+            if col == 0:
+                ax.legend(fontsize=7)
+    fig.suptitle("Split-half: within-task agreement (ceiling) vs cross-task, equal prompt counts; band = ±1 sd over splits")
+    fig.tight_layout()
+    fig.savefig(root / f"split_half{suffix}.png", dpi=130)
+    print(f"\nPlot: {root / f'split_half{suffix}.png'}")
+
+
 def analyze(args):
     root = args.output.resolve()
     directories = sorted(p.parent for p in root.glob("*/*/meta.json"))
@@ -726,8 +846,15 @@ def main(argv=None):
     ana.add_argument("--plot-depths", nargs="+", type=int, help="Extra executed-block numbers to plot.")
     ana.add_argument("--seed", type=int, default=0)
 
+    half = sub.add_parser("split-half", help="Within-task split-half ceiling vs cross-task agreement (CPU).")
+    half.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    half.add_argument("--only", nargs="+", help="Conditions like ouro/prompt standard/answer.")
+    half.add_argument("--splits", type=int, default=50)
+    half.add_argument("--correct-only", action="store_true")
+    half.add_argument("--seed", type=int, default=0)
+
     args = parser.parse_args(argv)
-    capture(args) if args.command == "capture" else analyze(args)
+    {"capture": capture, "analyze": analyze, "split-half": split_half}[args.command](args)
 
 
 if __name__ == "__main__":
