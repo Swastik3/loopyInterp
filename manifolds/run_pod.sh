@@ -19,7 +19,7 @@ export HF_HOME="${HF_HOME:-/workspace/hf_cache}" TOKENIZERS_PARALLELISM=false
 # Keep the image's CUDA torch; pin only what the code depends on.
 python -m pip install -q --break-system-packages --root-user-action=ignore \
   "transformers==4.55.4" "huggingface-hub==0.34.4" "tokenizers==0.21.4" \
-  "safetensors==0.6.2" scikit-learn scipy matplotlib "plotly>=5.24,<7" "tqdm>=4.66,<5" 2>&1 | tail -2
+  "safetensors==0.6.2" numpy scikit-learn scipy matplotlib "plotly>=5.24,<7" "tqdm>=4.66,<5" 2>&1 | tail -2
 
 target="${1:-all}"; shift || true
 
