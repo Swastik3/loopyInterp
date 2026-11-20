@@ -160,17 +160,24 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Weekday / mod-7 viewer</title>
+<meta name="claude:viewport-fit-sides" content="cover">
 __PLOTLY__
 <style>
-body { margin: 0; font: 14px system-ui, sans-serif; background: white; color: #222; }
-#bar { position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap;
-  align-items: center; gap: 10px 18px; padding: 10px 16px; background: white;
-  border-bottom: 1px solid #ddd; }
+/* Layout: sticky control bar over a full-height 3D plot. */
+:root { --bg: #fbfbfd; --fg: #1d2330; --muted: #5a6275; --line: #dde1ea; --grid: #d5d9e3; --panel: #ffffff; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #12151c; --fg: #e6e9f0; --muted: #9aa2b4; --line: #2a303c; --grid: #343b49; --panel: #181c25; color-scheme: dark } }
+:root[data-theme="dark"] { --bg: #12151c; --fg: #e6e9f0; --muted: #9aa2b4; --line: #2a303c; --grid: #343b49; --panel: #181c25; color-scheme: dark }
+body { margin: 0; font: 14px system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+#bar, #info, #legend { padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+#bar { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 10; display: flex; flex-wrap: wrap;
+  align-items: center; gap: 10px 18px; padding-block: 10px; background: var(--panel);
+  border-bottom: 1px solid var(--line); }
 #bar label { display: flex; align-items: center; gap: 6px; }
-select { font: inherit; padding: 4px; }
+select, button { font: inherit; padding: 4px; max-width: 100%; }
 #depth { width: min(360px, 60vw); }
-#info { padding: 6px 16px; color: #444; border-bottom: 1px solid #eee; }
-#legend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 6px 16px; }
+#info { padding-block: 6px; color: var(--muted); border-bottom: 1px solid var(--line); }
+#legend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding-block: 6px; }
 #legend span { display: inline-flex; align-items: center; gap: 5px; }
 #legend i { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
 #plot { width: 100%; }
@@ -296,7 +303,7 @@ function render() {
       x: on ? ring.map(p => p[0]) : [], y: on ? ring.map(p => p[1]) : [], z: on ? ring.map(p => p[2]) : [],
       text: labels.concat([""]), textfont: { color: TASK[t], size: 13 }, hoverinfo: "text",
       line: { color: TASK[t], width: 6 },
-      marker: { size: 8, color: colors.concat([colors[0]]), symbol: symbols[t], line: { color: "#000", width: 1 } } });
+      marker: { size: 8, color: colors.concat([colors[0]]), symbol: symbols[t], line: { color: getComputedStyle(document.documentElement).getPropertyValue("--fg").trim(), width: 1 } } });
   }
   const px = [], py = [], pz = [];
   if ($("pairs").checked && $("rings").checked && shown[0] && shown[1]) for (let k = 0; k < 7; k++) {
@@ -304,7 +311,7 @@ function render() {
     px.push(a[0], b[0], null); py.push(a[1], b[1], null); pz.push(a[2], b[2], null);
   }
   traces.push({ type: "scatter3d", mode: "lines", name: "matched pairs", x: px, y: py, z: pz,
-    hoverinfo: "skip", line: { color: "#555", width: 3, dash: "dash" } });
+    hoverinfo: "skip", line: { color: getComputedStyle(document.documentElement).getPropertyValue("--muted").trim(), width: 3, dash: "dash" } });
 
   // Zoom: axis ranges from the shown rings, aspect ratio kept true to the data.
   const ringPts = [0, 1].filter(t => shown[t]).flatMap(t => cent[t].filter(p => !isNaN(p[0])).map(p => p.map(x => x * factor[t])));
@@ -318,12 +325,14 @@ function render() {
     const span = Math.max(...ranges.map(r => r[1] - r[0]));
     ranges = ranges.map(r => { const mid = (r[0] + r[1]) / 2, half = Math.max((r[1] - r[0]) / 2, span * 0.15); return [mid - half, mid + half]; });
   }
-  const ax = k => Object.assign({ title: BASIS_NAMES[s.bi] + " PC" + (k + 1), zeroline: false },
+  const css = getComputedStyle(document.documentElement), fg = css.getPropertyValue("--fg").trim(), grid = css.getPropertyValue("--grid").trim();
+  const ax = k => Object.assign({ title: BASIS_NAMES[s.bi] + " PC" + (k + 1), zeroline: false, gridcolor: grid, color: fg },
     ranges ? { range: ranges[k], autorange: false } : { autorange: true });
   const span = ranges ? Math.max(...ranges.map(r => r[1] - r[0])) : 1;
   Plotly.react("plot", traces, {
     uirevision: "keep", margin: { l: 0, r: 0, t: 10, b: 0 },
-    legend: { x: 0, y: 1, bgcolor: "rgba(255,255,255,0.7)" },
+    paper_bgcolor: "rgba(0,0,0,0)", font: { color: fg },
+    legend: { x: 0, y: 1, bgcolor: "rgba(0,0,0,0)" },
     scene: Object.assign({ xaxis: ax(0), yaxis: ax(1), zaxis: ax(2), uirevision: "keep" }, ranges
       ? { aspectmode: "manual", aspectratio: { x: (ranges[0][1] - ranges[0][0]) / span, y: (ranges[1][1] - ranges[1][0]) / span, z: (ranges[2][1] - ranges[2][0]) / span } }
       : { aspectmode: "data" }),
