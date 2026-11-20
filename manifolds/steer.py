@@ -586,18 +586,23 @@ def load_shards(directory):
 
 
 def pair_metrics(mean_probs, pair, behavior, classes, ring, t):
-    """Metrics for one pair from base-averaged probs [T, C+1]."""
+    """Metrics for one pair from base-averaged probs [T, C+1].
+
+    `endpoint`/`visitation` take the top choice including 'other' (as in the paper);
+    the `_cond` versions take it among the answer classes only.
+    """
     a, b = pair
-    choice = mean_probs.argmax(-1)
     distance = behavior.distance(mean_probs)
     intermediate = path_classes(a, b, classes, ring)[1:-1]
-    visited = [c for c in intermediate if (choice == c).any()]
-    return {
+    metrics = {
         "energy": float(getattr(np, "trapezoid", getattr(np, "trapz", None))(distance, t)),
-        "endpoint": float(((choice[0] == a) + (choice[-1] == b)) / 2),
-        "visitation": float(len(visited) / len(intermediate)) if intermediate else np.nan,
         "other_mass": float(mean_probs[:, -1].mean()),
     }
+    for suffix, choice in (("", mean_probs.argmax(-1)), ("_cond", mean_probs[:, :-1].argmax(-1))):
+        visited = [c for c in intermediate if (choice == c).any()]
+        metrics["endpoint" + suffix] = (int(choice[0] == a) + int(choice[-1] == b)) / 2
+        metrics["visitation" + suffix] = float(len(visited) / len(intermediate)) if intermediate else np.nan
+    return metrics
 
 
 def summarize(values):
@@ -676,6 +681,8 @@ def plots(directory, meta, plan, summary, mean_probs, pairs, t):
         ("energy", "Bhattacharyya energy (lower = more natural)"),
         ("visitation", "Intermediate answers visited"),
         ("endpoint", "Endpoint success"),
+        ("visitation_cond", "Intermediate visited (answers only)"),
+        ("endpoint_cond", "Endpoint success (answers only)"),
         ("other_mass", "Mean p(other)"),
     ]
     if singles:
@@ -745,8 +752,9 @@ def plots(directory, meta, plan, summary, mean_probs, pairs, t):
         loops = sorted({loop_of(c["fit"][0]) for c in cross} | {loop_of(c["apply"][0]) for c in cross})
         index = {k: i for i, k in enumerate(loops)}
         cells = cross + [c for c in singles if loop_of(c["fit"][0]) in index and (c["fit"][0] - meta["prelude"]) % width == width - 1]
-        figure, axes = plt.subplots(2, len(MODES), figsize=(3.6 * len(MODES), 6.6), squeeze=False)
-        for row, (key, title) in enumerate((("energy", "energy"), ("visitation", "visitation"))):
+        rows = (("energy", "energy"), ("visitation", "visitation"), ("visitation_cond", "visitation, answers only"))
+        figure, axes = plt.subplots(len(rows), len(MODES), figsize=(3.6 * len(MODES), 3.3 * len(rows)), squeeze=False)
+        for row, (key, title) in enumerate(rows):
             for col, mode in enumerate(MODES):
                 grid = np.full((len(loops), len(loops)), np.nan)
                 for c in cells:
