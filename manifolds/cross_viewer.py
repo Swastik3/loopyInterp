@@ -198,6 +198,7 @@ select { font: inherit; padding: 4px; }
   <label><input id="points" type="checkbox" checked>prompts</label>
   <label><input id="rings" type="checkbox" checked>centroid rings</label>
   <label><input id="pairs" type="checkbox" checked>matched pairs</label>
+  <label title="Fit the axes to the centroid rings (prompts outside are clipped)"><input id="fit" type="checkbox" checked>zoom to rings</label>
   <label title="Scale each task so its centroid ring has unit RMS"><input id="equal" type="checkbox" checked>equalize ring sizes</label>
   <label><input id="correct" type="checkbox">correct only</label>
 </div>
@@ -305,11 +306,27 @@ function render() {
   traces.push({ type: "scatter3d", mode: "lines", name: "matched pairs", x: px, y: py, z: pz,
     hoverinfo: "skip", line: { color: "#555", width: 3, dash: "dash" } });
 
-  const ax = k => ({ title: BASIS_NAMES[s.bi] + " PC" + k, zeroline: false });
+  // Zoom: axis ranges from the shown rings, aspect ratio kept true to the data.
+  const ringPts = [0, 1].filter(t => shown[t]).flatMap(t => cent[t].filter(p => !isNaN(p[0])).map(p => p.map(x => x * factor[t])));
+  let ranges = null;
+  if ($("fit").checked && ringPts.length) {
+    ranges = [0, 1, 2].map(j => {
+      const lo = Math.min(...ringPts.map(p => p[j])), hi = Math.max(...ringPts.map(p => p[j]));
+      const mid = (lo + hi) / 2, half = Math.max((hi - lo) / 2, 1e-9) * 1.5;
+      return [mid - half, mid + half];
+    });
+    const span = Math.max(...ranges.map(r => r[1] - r[0]));
+    ranges = ranges.map(r => { const mid = (r[0] + r[1]) / 2, half = Math.max((r[1] - r[0]) / 2, span * 0.15); return [mid - half, mid + half]; });
+  }
+  const ax = k => Object.assign({ title: BASIS_NAMES[s.bi] + " PC" + (k + 1), zeroline: false },
+    ranges ? { range: ranges[k], autorange: false } : { autorange: true });
+  const span = ranges ? Math.max(...ranges.map(r => r[1] - r[0])) : 1;
   Plotly.react("plot", traces, {
     uirevision: "keep", margin: { l: 0, r: 0, t: 10, b: 0 },
     legend: { x: 0, y: 1, bgcolor: "rgba(255,255,255,0.7)" },
-    scene: { xaxis: ax(1), yaxis: ax(2), zaxis: ax(3), aspectmode: "data", uirevision: "keep" },
+    scene: Object.assign({ xaxis: ax(0), yaxis: ax(1), zaxis: ax(2), uirevision: "keep" }, ranges
+      ? { aspectmode: "manual", aspectratio: { x: (ranges[0][1] - ranges[0][0]) / span, y: (ranges[1][1] - ranges[1][0]) / span, z: (ranges[2][1] - ranges[2][0]) / span } }
+      : { aspectmode: "data" }),
   }, { displaylogo: false, responsive: true });
 
   const cap = v.captured[s.d][BASIS_NAMES[s.bi]];
@@ -355,7 +372,7 @@ $("play").onclick = () => {
   }, 400);
 };
 $("cond").onchange = setCondition;
-for (const id of ["basis", "color", "depth", "showW", "showM", "points", "rings", "pairs", "equal", "correct"])
+for (const id of ["basis", "color", "depth", "showW", "showM", "points", "rings", "pairs", "fit", "equal", "correct"])
   $(id).addEventListener("input", render);
 function resize() {
   $("plot").style.height = Math.max(480, innerHeight - $("bar").offsetHeight - $("info").offsetHeight - $("legend").offsetHeight) + "px";
