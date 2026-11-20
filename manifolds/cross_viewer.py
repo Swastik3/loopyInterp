@@ -175,7 +175,8 @@ body { margin: 0; font: 14px system-ui, sans-serif; background: var(--bg); color
   border-bottom: 1px solid var(--line); }
 #bar label { display: flex; align-items: center; gap: 6px; }
 select, button { font: inherit; padding: 4px; max-width: 100%; }
-#depth { width: min(360px, 60vw); }
+#loop, #layer { width: min(220px, 40vw); }
+.val { min-width: 5.5em; color: var(--muted); font-variant-numeric: tabular-nums; }
 #info { padding-block: 6px; color: var(--muted); border-bottom: 1px solid var(--line); }
 #legend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding-block: 6px; }
 #legend span { display: inline-flex; align-items: center; gap: 5px; }
@@ -198,7 +199,8 @@ select, button { font: inherit; padding: 4px; max-width: 100%; }
     <option value="hops">hops / operations</option>
     <option value="correct">correct</option>
   </select></label>
-  <label>Depth <input id="depth" type="range" min="0" value="0"></label>
+  <label id="loopWrap">Loop <input id="loop" type="range" min="0" value="0"><span id="loopVal" class="val"></span></label>
+  <label><span id="layerName">Layer</span> <input id="layer" type="range" min="0" value="0"><span id="layerVal" class="val"></span></label>
   <button id="play">Play</button>
   <label><input id="showW" type="checkbox" checked>weekdays</label>
   <label><input id="showM" type="checkbox" checked>mod7</label>
@@ -242,7 +244,7 @@ function viridis(t) {
 
 function state() {
   const ci = +$("cond").value, v = VIEWS[ci];
-  const d = Math.min(+$("depth").value, v.depth_names.length - 1);
+  const d = depthIndex(v);
   const correctOnly = $("correct").checked && v.maps_correct;
   const map = (correctOnly ? v.maps_correct[d] : v.maps[d]) || v.maps[d];
   return { ci, v, d, bi: +$("basis").value, color: $("color").value, correctOnly, map };
@@ -360,11 +362,35 @@ function legend(s, cyc) {
   $("legend").innerHTML = items.map(([c, t]) => "<span><i style='background:" + c + "'></i>" + t + "</span>").join("");
 }
 
+// Ouro depths are "Loop L, block B": one slider per axis. Other models: one layer slider.
+function grid(v) {
+  if (!v._grid) {
+    const m = v.depth_names.map(n => /^Loop (\d+), block (\d+)$/.exec(n));
+    if (m.every(Boolean)) {
+      const loops = [...new Set(m.map(x => +x[1]))].sort((a, b) => a - b);
+      const blocks = [...new Set(m.map(x => +x[2]))].sort((a, b) => a - b);
+      const index = new Map(m.map((x, d) => [+x[1] + "," + +x[2], d]));
+      v._grid = { looped: true, loops, blocks, at: (li, bi) => index.get(loops[li] + "," + blocks[bi]) };
+    } else {
+      v._grid = { looped: false, loops: [1], blocks: v.depth_names.map((_, d) => d), at: (li, bi) => bi };
+    }
+  }
+  return v._grid;
+}
+function depthIndex(v) {
+  const g = grid(v), li = +$("loop").value, bi = +$("layer").value, d = g.at(li, bi);
+  $("loopVal").textContent = g.looped ? g.loops[li] + " / " + g.loops[g.loops.length - 1] : "";
+  $("layerVal").textContent = g.looped ? "block " + g.blocks[bi] : (bi + 1) + " / " + g.blocks.length;
+  return d === undefined ? v.depth_names.length - 1 : d;
+}
 function setCondition() {
-  const v = VIEWS[+$("cond").value], depth = $("depth");
-  const keepEnd = +depth.value >= +depth.max;
-  depth.max = v.depth_names.length - 1;
-  if (keepEnd || +depth.value > +depth.max) depth.value = depth.max;
+  const v = VIEWS[+$("cond").value], g = grid(v), loop = $("loop"), layer = $("layer");
+  const atEnd = +loop.value >= +loop.max && +layer.value >= +layer.max;
+  loop.max = g.loops.length - 1; layer.max = g.blocks.length - 1;
+  if (atEnd || +loop.value > +loop.max) loop.value = loop.max;
+  if (atEnd || +layer.value > +layer.max) layer.value = layer.max;
+  $("loopWrap").hidden = !g.looped;
+  $("layerName").textContent = g.looped ? "Block" : "Layer";
   $("correct").disabled = !v.maps_correct;
   if (!v.maps_correct) $("correct").checked = false;
   render();
@@ -375,20 +401,21 @@ $("play").onclick = () => {
   if (timer) { clearInterval(timer); timer = null; $("play").textContent = "Play"; return; }
   $("play").textContent = "Pause";
   timer = setInterval(() => {
-    const d = $("depth");
-    d.value = +d.value >= +d.max ? 0 : +d.value + 1;
+    const loop = $("loop"), layer = $("layer");
+    if (+layer.value < +layer.max) layer.value = +layer.value + 1;
+    else { layer.value = 0; loop.value = +loop.value >= +loop.max ? 0 : +loop.value + 1; }
     render();
   }, 400);
 };
 $("cond").onchange = setCondition;
-for (const id of ["basis", "color", "depth", "showW", "showM", "points", "rings", "pairs", "fit", "equal", "correct"])
+for (const id of ["basis", "color", "loop", "layer", "showW", "showM", "points", "rings", "pairs", "fit", "equal", "correct"])
   $(id).addEventListener("input", render);
 function resize() {
   $("plot").style.height = Math.max(480, innerHeight - $("bar").offsetHeight - $("info").offsetHeight - $("legend").offsetHeight) + "px";
   Plotly.Plots.resize("plot");
 }
-$("depth").max = VIEWS[0].depth_names.length - 1;
-$("depth").value = $("depth").max;
+$("loop").max = $("loop").value = 99;
+$("layer").max = $("layer").value = 999;
 setCondition();
 addEventListener("resize", resize);
 resize();
