@@ -114,7 +114,13 @@ centroids of each task at every depth:
 ```bash
 bash manifolds/run_pod.sh            # RunPod: download, capture Ouro + Qwen, analyze
 python manifolds/cross_manifold.py analyze --correct-only   # prompt position only
+python manifolds/cross_manifold.py split-half               # noise ceiling for the overlap metrics
 ```
+
+`split-half` gives the ceiling for "same manifold". It halves each task's prompts 50 times
+(stratified by answer) and compares within-task agreement (weekday half vs weekday half,
+mod7 vs mod7) against cross-task agreement at the same prompt count. The output is
+`analysis*/split_half.json` and `results_cross/split_half{,_correct}.png`.
 
 Outputs go to `manifolds/results_cross/<model>/<position>/analysis/`. This holds `summary.png`
 (all metrics vs depth), `shared_blockNNN.png` (both rings in each task's PCA basis,
