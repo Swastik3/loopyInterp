@@ -26,19 +26,40 @@ bash download_models.sh /scratch/$USER/models   # optional destination directory
 ```
 
 The script downloads `ByteDance/Ouro-2.6B` into `ouro-2.6b/`,
-`tomg-group-umd/huginn-0125` into `huginn/`, and `Qwen/Qwen3-4B-Base` into
-`qwen3-4b-base/` below the destination. Existing Ouro-1.4B files are preserved.
+`tomg-group-umd/huginn-0125` into `huginn/`, `Qwen/Qwen3-4B-Base` into
+`qwen3-4b-base/`, and `meta-llama/Llama-3.2-3B` into `llama-3.2-3b/`
+below the destination. Existing Ouro-1.4B files are preserved.
 Custom locations and older checkpoints remain accessible with `--model-dir`.
 
+Llama downloads require access to the Meta model on Hugging Face and an
+authenticated `hf auth login` session. This is the base checkpoint, not Instruct.
+
 ```bash
-python manifolds/manifold.py --model ouro --manifold grid
-python manifolds/manifold.py --model standard --manifold days
+python manifolds/manifold.py --model ouro --manifold mod7
+python manifolds/manifold.py --model standard --manifold weekdays
 ```
 
+Llama-3.2-3B is an additional dense baseline with 28 layers and approximately
+3.2B parameters (about 6.4 GB of BF16/FP16 weights, excluding inference memory).
+Use the standard loader and a separate output parent to preserve Qwen results:
+
+```bash
+models="/scratch0/$USER/models"
+hf download meta-llama/Llama-3.2-3B --local-dir "$models/llama-3.2-3b"
+python manifolds/manifold.py --model standard \
+  --model-dir "$models/llama-3.2-3b" \
+  --manifold weekdays mod7 age --with-answer --match-blocks 28 \
+  --output manifolds/results_llama_answer
+```
+
+For matched-block comparisons with Llama, run Ouro and Huginn with the same
+`--match-blocks 28` grid and prompt settings. See `manifolds/README.md` for
+comparison commands. Qwen remains the default standard checkpoint.
+
 Ouro defaults to four loops (48 × 4 = 192 block applications); Huginn defaults
-to 32 loops. Standard models run one pass and produce only manifold PNGs, a
-depth GIF, and PCA JSON. Accuracy and native loop-readout diagnostics are limited
-to Ouro and Huginn. Qwen3-4B-Base is a memory-constrained baseline; parameters, depth, and FLOPs
+to 32 loops. Standard models run one pass. All models produce manifold PNGs, a
+depth GIF, PCA JSON, and final-answer accuracy when the answer is withheld.
+Ouro and Huginn also provide native loop-readout diagnostics. Qwen3-4B-Base is a memory-constrained baseline; parameters, depth, and FLOPs
 are not matched to Ouro.
 
 
@@ -53,8 +74,7 @@ not a measured GPU peak. Use the existing BF16 default on supported GPUs, or
 The checkpoint lives in `models/qwen3-4b-base/`; old Qwen3-8B-Base weights in
 `models/standard/` are preserved and never selected by the new default. Existing
 `--model-dir` arguments must point to the new folder to use 4B. Result folders
-remain `manifolds/results/standard/<task>/`, and standard models still produce
-manifold plots and coordinates only.
+remain `manifolds/results/standard/<task>/`. Standard models also score final answers.
 
 ```bash
 hf download Qwen/Qwen3-4B-Base --local-dir models/qwen3-4b-base

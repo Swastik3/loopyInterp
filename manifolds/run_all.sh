@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run after installing requirements and downloading all four checkpoints.
+# Usage: bash manifolds/run_all.sh [models_directory] [output_directory]
+# Relative paths are resolved from the calling shell. Activate your Python env first.
+if (( $# > 2 )); then
+    echo "Usage: bash manifolds/run_all.sh [models_directory] [output_directory]" >&2
+    exit 2
+fi
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+models_dir="${1:-$repo_dir/models}"
+output_dir="${2:-$repo_dir/manifolds/results_all}"
+if ! python_bin="$(command -v "${PYTHON_BIN:-python}")"; then
+    echo "Python was not found. Activate your environment or set PYTHON_BIN." >&2
+    exit 1
+fi
+case "$python_bin" in
+    /* | [A-Za-z]:/*) ;;
+    *) python_bin="$PWD/$python_bin" ;;
+esac
+
+models_dir="$(cd -- "$models_dir" && pwd)"
+checkpoints=(ouro-2.6b huginn qwen3-4b-base llama-3.2-3b)
+for checkpoint in "${checkpoints[@]}"; do
+    if [[ ! -f "$models_dir/$checkpoint/config.json" ]]; then
+        echo "Missing checkpoint config: $models_dir/$checkpoint/config.json" >&2
+        echo "Run download_models.sh with this models directory first." >&2
+        exit 1
+    fi
+done
+
+# Fail before starting GPU work if dependencies or the destination are invalid.
+"$python_bin" -c 'import matplotlib, numpy, plotly, scipy, sklearn, torch, transformers'
+output_dir="$("$python_bin" -c '
+from pathlib import Path
+import sys
+output, allowed = (Path(value).resolve() for value in sys.argv[1:])
+if not output.is_relative_to(allowed) or output == allowed:
+    raise SystemExit("Output directory must be a subfolder of manifolds/.")
+print(output)
+' "$output_dir" "$repo_dir/manifolds")"
+cd -- "$repo_dir"
+
+tasks=(weekdays mod7 age)
+# A common grid through 28 blocks accommodates the shorter Llama baseline.
+# Native Qwen evolution still includes all 36 layers.
+common_args=(--manifold "${tasks[@]}" --with-answer --match-blocks 28)
+llama_output="$output_dir/llama-3.2-3b"
+
+echo "[1/3] Running all tasks sequentially on Ouro, Huginn, Qwen, and Llama..."
+"$python_bin" manifolds/manifold.py --model ouro \
+    --model-dir "$models_dir/ouro-2.6b" --loops 4 \
+    "${common_args[@]}" --within-loop-evolution --output "$output_dir"
+"$python_bin" manifolds/manifold.py --model huginn \
+    --model-dir "$models_dir/huginn" --loops 32 \
+    "${common_args[@]}" --within-loop-evolution --output "$output_dir"
+"$python_bin" manifolds/manifold.py --model standard \
+    --model-dir "$models_dir/qwen3-4b-base" \
+    "${common_args[@]}" --output "$output_dir"
+"$python_bin" manifolds/manifold.py --model standard \
+    --model-dir "$models_dir/llama-3.2-3b" \
+    "${common_args[@]}" --output "$llama_output"
+
+echo "[2/3] Comparing each dense baseline with Ouro and Huginn..."
+for task in "${tasks[@]}"; do
+    "$python_bin" manifolds/analysis.py compare \
+        "$output_dir/standard/$task/evolution_$task.json" \
+        "$output_dir/ouro/$task/evolution_$task.json" \
+        "$output_dir/huginn/$task/evolution_$task.json" \
+        --output "$output_dir/comparisons/$task/qwen3-4b-base"
+    "$python_bin" manifolds/analysis.py compare \
+        "$llama_output/standard/$task/evolution_$task.json" \
+        "$output_dir/ouro/$task/evolution_$task.json" \
+        "$output_dir/huginn/$task/evolution_$task.json" \
+        --output "$output_dir/comparisons/$task/llama-3.2-3b"
+done
+
+echo "[3/3] Building individual PCA viewers and the whole-results dashboard..."
+run_directories=("$output_dir/ouro" "$output_dir/huginn" \
+    "$output_dir/standard" "$llama_output/standard")
+for run_directory in "${run_directories[@]}"; do
+    for task in "${tasks[@]}"; do
+        "$python_bin" manifolds/viewer.py "$run_directory/$task/pca_$task.json"
+    done
+done
+"$python_bin" manifolds/plot_viewer.py "$output_dir"
+
+echo "Finished. Open $output_dir/plot_viewer.html"

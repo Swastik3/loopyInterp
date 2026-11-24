@@ -223,3 +223,6 @@ __marimo__/
 /manifolds/models/
 /manifolds/results/
 /manifolds/data/
+
+# Result directories at any depth
+results*/

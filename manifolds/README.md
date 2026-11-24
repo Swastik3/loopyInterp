@@ -12,6 +12,20 @@
 
 ## Run
 
+After installing dependencies and downloading all four checkpoints, run the complete supplied-answer pipeline:
+
+```bash
+bash manifolds/run_all.sh "/scratch0/$USER/models"
+```
+
+This runs weekdays, mod7, and age sequentially on Ouro (4 loops), Huginn (32 loops), Qwen3-4B-Base, and Llama-3.2-3B Base. It collects within-loop evolution for both recurrent models, generates comparisons for each dense baseline, creates all individual PCA viewers, and builds `manifolds/results_all/plot_viewer.html`. All runs use raw prompts with supplied answers. The shared executed-block grid ends at 28 to accommodate Llama; Qwen's native trajectory still contains all 36 layers.
+
+The optional second argument selects an output directory inside `manifolds/`. Paths may contain spaces and relative paths are resolved from your calling directory. With no arguments, models are read from the repository's `models/`. Activate the project environment first; `PYTHON_BIN=python3.10` can select another interpreter. Existing model/task result folders at the destination are replaced by collection. Qwen and Llama outputs remain separate, and comparison PNGs stay inside the same output parent.
+
+```bash
+bash manifolds/run_all.sh "/scratch0/$USER/models" manifolds/results_new
+```
+
 Use Python 3.10–3.12 and the CUDA build of Torch appropriate for your GPU. Run from the repository root with your environment activated.
 
 ```bash
@@ -39,6 +53,22 @@ python manifolds/manifold.py --model standard \
 Omitting `--manifold`, or selecting `all`, runs all three tasks. Defaults are Ouro at four loops, Huginn at 32, and standard models at one pass. Default checkpoint directories are `models/ouro-2.6b/`, `models/huginn/`, and `models/qwen3-4b-base/`. `--model-dir` supports custom locations and compatible older checkpoints.
 
 `--capture loops` observes the last shared block per loop. `--capture blocks` observes every recurrent block using the loaded layer count. Standard capture observes each transformer layer, with `--layers-path` available for other layouts.
+
+### Llama-3.2-3B Base
+
+The download script also includes `meta-llama/Llama-3.2-3B` in `llama-3.2-3b/`. Accept Meta's model access terms at https://huggingface.co/meta-llama/Llama-3.2-3B and authenticate with `hf auth login` before downloading. To download only Llama:
+
+```bash
+hf download meta-llama/Llama-3.2-3B --local-dir "$models/llama-3.2-3b"
+python manifolds/manifold.py --model standard \
+  --model-dir "$models/llama-3.2-3b" \
+  --manifold weekdays mod7 age --with-answer --match-blocks 28 \
+  --output manifolds/results_llama_answer
+```
+
+Llama uses the existing standard-model path: one pass, one capture per transformer layer, and final-answer scoring when the answer is withheld. It has 28 layers; `--match-blocks 36` exceeds its depth. For geometry without the answer, omit `--with-answer` and use `--output manifolds/results_llama`. Use raw prompts for this base checkpoint; optional chat formatting requires a tokenizer with a chat template.
+
+The separate output parent keeps Qwen results intact. Llama task outputs are under `manifolds/results_llama_answer/standard/<task>/`. Qwen remains the default for `--model standard` without `--model-dir`.
 
 ## Prompt formatting and scoring
 
@@ -81,6 +111,21 @@ done
 
 Comparisons require matching ordered examples, labels, seed, block grid, prompt mode, and supplied-answer setting. They plot native geometry by relative depth, matched-block geometry, and four-block drift/alignment. If all runs contain topology, `centroid_topology.png` compares persistence on both grids. Outputs go under `manifolds/results/comparisons/<task>/` with condition subfolders.
 
+To compare Llama with the recurrent models, all inputs must use `--match-blocks 28`. Existing 36-block runs need to be rerun on the 28-block grid. With matching Ouro and Huginn runs saved under `manifolds/results_answer/`:
+
+```bash
+for task in weekdays mod7 age; do
+  python manifolds/analysis.py compare \
+    "manifolds/results_llama_answer/standard/$task/evolution_$task.json" \
+    "manifolds/results_answer/ouro/$task/evolution_$task.json" \
+    "manifolds/results_answer/huginn/$task/evolution_$task.json"
+done
+```
+
+Comparison analysis accepts any standard baseline. Existing Qwen comparison paths are unchanged; other baselines add their checkpoint folder name, for example `manifolds/results/comparisons/weekdays/llama-3.2-3b/with_answer/`.
+
+Pass `--output manifolds/<run>/comparisons/<task>/<baseline>` to `analysis.py compare` to keep comparison PNGs alongside a particular run. The directory must stay within `manifolds/`. The complete pipeline uses this option so its dashboard gallery includes its comparison plots.
+
 ## Viewer
 
 ```bash
@@ -88,6 +133,37 @@ python manifolds/viewer.py manifolds/results_answer/huginn/age/pca_age.json
 ```
 
 The viewer manually exports self-contained HTML beside the JSON. Rotate, zoom, change depth or feature, and toggle centroids with its controls. NumPy and Plotly are required. The viewer also accepts earlier JSONs.
+
+## Whole-results plot dashboard
+
+Generate the dashboard manually after collecting results:
+
+```bash
+python manifolds/plot_viewer.py manifolds/results_answer
+```
+
+Open `manifolds/results_answer/plot_viewer.html` in a browser. It recursively loads evolution JSONs and builds interactive geometry, dimension, drift/alignment, CKA, spline/curvature, and topology plots. Choose a task, compatible dataset/condition, models, feature, and depth view. It includes a gallery of saved plots, including existing comparison and readout images under the supplied folder. Comparisons are generated directly from JSON; running `analysis.py compare` first is unnecessary.
+
+The HTML embeds Plotly and all metrics, so interactive plots work offline. Gallery images normally remain linked to their files; use `--embed-images` for a larger HTML that also includes the images. `--output /path/to/plots.html` chooses a different filename. The existing `viewer.py` remains the individual PCA point-cloud viewer.
+
+For the within-loop comparison, add `--within-loop-evolution` to each recurrent collection command. This implies `--evolution` and analyzes every core block of every loop, captured in the same forward pass. Each recurrent model gets an independent slider selecting its saved loop, compared against the dense model's full layer trajectory. Ordinary PCA plots, native loop metrics, and loop readouts keep their original checkpoints. Raw activations remain in CPU RAM; collecting all core blocks increases CPU memory and analysis time. Only metrics and projected curves are saved.
+
+```bash
+python manifolds/manifold.py --model ouro --model-dir "$models/ouro-2.6b" \
+  --loops 4 --manifold weekdays mod7 age --with-answer \
+  --match-blocks 36 --within-loop-evolution --output manifolds/results_answer
+python manifolds/manifold.py --model huginn --model-dir "$models/huginn" \
+  --loops 32 --manifold weekdays mod7 age --with-answer \
+  --match-blocks 36 --within-loop-evolution --output manifolds/results_answer
+python manifolds/manifold.py --model standard --model-dir "$models/qwen3-4b-base" \
+  --manifold weekdays mod7 age --with-answer \
+  --match-blocks 36 --output manifolds/results_answer
+python manifolds/plot_viewer.py manifolds/results_answer
+```
+
+Relative depth scales each native trajectory by its own checkpoint count. Executed-block comparison requires identical four-block grids. Within-loop comparison can use fractional loop/pass depth or local block counts; local counts restart at one and exclude Huginn's prelude. Hover labels retain Huginn's global executed-block offset. One-block transitions are measured within each selected loop without crossing loop boundaries. Their alignment bases and maps are fitted separately for each trajectory. Shared map errors therefore describe transfer between intervals of that trajectory, rather than transfer across loops. CKA remains within-model, and each model's spline coordinates use its own display PCA basis.
+
+Only matching ordered examples, labels, seeds, prompt mode, and supplied-answer setting are grouped for comparison. Older evolution JSONs support their existing views; missing within-loop data requires recollection and is never inferred from PCA coordinates. Legacy files without comparison fingerprints are isolated for individual viewing.
 
 ## GPU memory
 

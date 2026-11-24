@@ -882,6 +882,11 @@ def comparison_metadata(task, prompts, labels, run, *, source_prompts=None):
         "model": run["model"],
         "model_type": run["architecture"]["model_type"],
         "checkpoint": Path(run["model_dir"]).name,
+        "loops": run.get("loops"),
+        "blocks_per_loop": run.get("blocks_per_loop"),
+        "prelude_blocks": run.get("prelude_blocks", 0),
+        "architecture": run.get("architecture"),
+        "pca_basis": run.get("pca_basis", "final"),
     }
     if prompt_format == "chat_template" or with_answer:
         rendered = json.dumps(prompts, ensure_ascii=False, separators=(",", ":"))
@@ -902,11 +907,12 @@ def save_evolution(
     *,
     seed,
     matched_states=None,
+    within_loop_states=None,
     prompts=None,
     source_prompts=None,
     run=None,
 ):
-    """Analyze native depths and an optional block grid without saving activations."""
+    """Save metrics on native, matched, and optional within-loop block trajectories."""
     indices = np.arange(len(activations))[depth_indices]
     result = {
         "schema_version": 1,
@@ -916,13 +922,45 @@ def save_evolution(
         "depth_names": [depth_names[index] for index in indices],
         **measure_evolution(activations[depth_indices], labels, task, project, seed),
     }
-    if matched_states is not None:
+    if run is not None and prompts is not None:
         result["comparison"] = comparison_metadata(
             task, prompts, labels, run, source_prompts=source_prompts
         )
+    if matched_states is not None:
         result["matched_blocks"] = {
             "block_counts": list(range(4, run["match_blocks"] + 1, 4)),
             **measure_evolution(matched_states, labels, task, project, seed),
+        }
+    if within_loop_states is not None:
+        blocks_per_loop, loops = run["blocks_per_loop"], run["loops"]
+        prelude = run.get("prelude_blocks", 0)
+        if len(within_loop_states) != blocks_per_loop * loops:
+            raise ValueError("Within-loop capture must contain every recurrent block.")
+        trajectories = []
+        for index in range(loops):
+            print(f"Analyzing loop {index + 1}/{loops} block trajectory...", flush=True)
+            start = index * blocks_per_loop
+            trajectories.append(
+                {
+                    "loop": index + 1,
+                    "block_counts": list(range(1, blocks_per_loop + 1)),
+                    "executed_blocks": list(
+                        range(prelude + start + 1, prelude + start + blocks_per_loop + 1)
+                    ),
+                    "depth_names": [
+                        f"Loop {index + 1}, block {block}"
+                        for block in range(1, blocks_per_loop + 1)
+                    ],
+                    **measure_evolution(
+                        within_loop_states[start : start + blocks_per_loop],
+                        labels, task, project, seed,
+                    ),
+                }
+            )
+        result["within_loops"] = {
+            "blocks_per_loop": blocks_per_loop,
+            "prelude_blocks": prelude,
+            "loops": trajectories,
         }
     with (output / f"evolution_{task}.json").open("w", encoding="utf-8") as file:
         json.dump(
@@ -937,7 +975,7 @@ def save_evolution(
 
 def load_comparison(paths):
     if not 2 <= len(paths) <= 3:
-        raise ValueError("Supply one Qwen run and one or two recurrent runs.")
+        raise ValueError("Supply one standard run and one or two recurrent runs.")
     runs = []
     for path in paths:
         with path.open(encoding="utf-8") as file:
@@ -987,11 +1025,8 @@ def load_comparison(paths):
         or set(roles) - {"standard", "ouro", "huginn"}
     ):
         raise ValueError(
-            "Supply one Qwen run and at most one run each for Ouro and Huginn."
+            "Supply one standard run and at most one run each for Ouro and Huginn."
         )
-    baseline = runs[roles.index("standard")]
-    if not baseline["comparison"]["model_type"].startswith("qwen"):
-        raise ValueError("The standard run must be a Qwen checkpoint.")
     return sorted(
         runs,
         key=lambda run: ("standard", "ouro", "huginn").index(
@@ -1181,9 +1216,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     compare = commands.add_parser(
-        "compare", help="Plot a Qwen baseline against recurrent runs."
+        "compare", help="Plot a standard baseline against recurrent runs."
     )
     compare.add_argument("runs", nargs="+", type=Path, metavar="evolution-json")
+    compare.add_argument(
+        "--output", type=Path,
+        help="Comparison output directory within manifolds/; defaults to results/comparisons/<task>/.",
+    )
     args = parser.parse_args(argv)
     try:
         runs = load_comparison(args.runs)
@@ -1191,12 +1230,23 @@ def main(argv=None):
         task = runs[0]["task"]
         base = root / "results" / "comparisons"
         expected = base / task
+        baseline = runs[0]["comparison"]
+        if not baseline["model_type"].startswith("qwen"):
+            # Preserve existing Qwen paths; keep additional baselines separate.
+            checkpoint = Path(baseline["checkpoint"]).name
+            if checkpoint in {"", ".", ".."}:
+                raise ValueError("Invalid standard checkpoint name.")
+            expected /= checkpoint
         if runs[0]["comparison"]["prompt_format"] == "chat_template":
             expected /= "chat_template"
         if runs[0]["comparison"].get("with_answer"):
             expected /= "with_answer"
-        output = expected.resolve()
-        if not task.isidentifier() or output != expected:
+        output = (args.output.expanduser() if args.output else expected).resolve()
+        if (
+            not task.isidentifier()
+            or not output.is_relative_to(root)
+            or (args.output is None and output != expected)
+        ):
             raise ValueError("Invalid comparison task or result directory.")
     except (KeyError, OSError, TypeError, ValueError) as error:
         compare.error(str(error))

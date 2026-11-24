@@ -606,11 +606,11 @@ def depth_layout(model, args, *, all_blocks=False):
 
 
 def matched_capture_layout(model, args):
-    """Select the union of normal PCA depths and the four-block grid."""
+    """Select PCA depths, the optional block grid, and optional loop interiors."""
     blocks, names = depth_layout(model, args, all_blocks=True)
     prelude = list(model.transformer.prelude) if args.model == "huginn" else []
     names = [f"Prelude block {i + 1}" for i in range(len(prelude))] + names
-    if args.match_blocks > len(names):
+    if args.match_blocks is not None and args.match_blocks > len(names):
         raise ValueError(
             f"--match-blocks {args.match_blocks} exceeds the {len(names)} "
             f"available executed blocks for {args.model}."
@@ -619,8 +619,10 @@ def matched_capture_layout(model, args):
         native = range(len(prelude) + len(blocks) - 1, len(names), len(blocks))
     else:
         native = range(len(prelude), len(names))
-    matched = range(3, args.match_blocks, 4)
+    matched = range(3, args.match_blocks or 0, 4)
     selected = sorted(set(native) | set(matched))
+    if getattr(args, "within_loop_evolution", False) and args.model in LOOPED_MODELS:
+        selected = sorted(set(selected) | set(range(len(prelude), len(names))))
     positions = {index: position for position, index in enumerate(selected)}
     return (
         blocks,
@@ -1433,6 +1435,7 @@ def plot(
     loop_readout=None,
     evolution_depths=None,
     matched_states=None,
+    within_loop_states=None,
     source_prompts=None,
 ):
     """Save shared PCA and bounded joint MDS views plus optional diagnostics."""
@@ -1476,6 +1479,7 @@ def plot(
             project_curve,
             seed=run["seed"],
             matched_states=matched_states,
+            within_loop_states=within_loop_states,
             prompts=prompts,
             source_prompts=source_prompts,
             run=run,
@@ -1801,6 +1805,11 @@ def main(argv=None):
         help="Analyze activation geometry across completed loops or standard layers.",
     )
     parser.add_argument(
+        "--within-loop-evolution",
+        action="store_true",
+        help="Analyze every block within each loop for plot_viewer.py; implies --evolution. Uses additional CPU RAM.",
+    )
+    parser.add_argument(
         "--match-blocks",
         type=int,
         metavar="N",
@@ -1839,6 +1848,8 @@ def main(argv=None):
         help="Output parent within manifolds/; model/task subfolders added. Existing task results are replaced.",
     )
     args = parser.parse_args(argv)
+    if args.within_loop_evolution:
+        args.evolution = True
     if args.match_blocks is not None:
         if args.match_blocks < 8 or args.match_blocks % 4:
             parser.error(
@@ -1928,7 +1939,7 @@ def main(argv=None):
         evolution_depths = slice(stride - 1, None, stride)
     observed_blocks, observed_names = blocks, depth_names
     prelude, capture_indices = (), None
-    if args.match_blocks is not None:
+    if args.match_blocks is not None or (args.within_loop_evolution and recurrent_model):
         try:
             observed_blocks, observed_names, prelude, capture_indices, positions = (
                 matched_capture_layout(model, args)
@@ -1950,6 +1961,10 @@ def main(argv=None):
             ),
         },
         "loops": args.loops,
+        "within_loop_evolution": args.within_loop_evolution,
+        "blocks_per_loop": len(depth_layout(model, args, all_blocks=True)[0])
+        if recurrent_model else None,
+        "prelude_blocks": len(model.transformer.prelude) if args.model == "huginn" else 0,
         "capture": args.capture if recurrent_model else "layers",
         "chat_template": args.chat_template,
         "with_answer": args.with_answer,
@@ -2023,11 +2038,19 @@ def main(argv=None):
             capture_indices=capture_indices,
             prelude=prelude,
         )
-        activations, matched_states = captured, None
+        activations, matched_states, within_loop_states = captured, None, None
         if capture_indices is not None:
             native_positions, matched_positions = positions
             activations = select_depths(captured, native_positions)
-            matched_states = select_depths(captured, matched_positions)
+            if matched_positions:
+                matched_states = select_depths(captured, matched_positions)
+            if args.within_loop_evolution and recurrent_model:
+                core_positions = [
+                    position
+                    for position, index in enumerate(sorted(capture_indices))
+                    if index >= len(prelude)
+                ]
+                within_loop_states = select_depths(captured, core_positions)
         del captured
         evaluation = (
             evaluate_answers(
@@ -2070,9 +2093,10 @@ def main(argv=None):
             loop_readout=readout,
             evolution_depths=evolution_depths,
             matched_states=matched_states,
+            within_loop_states=within_loop_states,
             source_prompts=source_prompts,
         )
-        del activations, matched_states
+        del activations, matched_states, within_loop_states
         print(f"Saved plots, GIF, and PCA coordinates to {output}")
 
 
