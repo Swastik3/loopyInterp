@@ -6,10 +6,12 @@ No model, GPU, raw activations, or analysis rerun is needed to open saved metric
 
 import argparse
 import base64
+from contextlib import contextmanager
 import json
 import mimetypes
 import os
 from pathlib import Path
+import tempfile
 from urllib.parse import quote
 
 
@@ -40,7 +42,7 @@ def load_results(root, output, *, embed_images=False):
             info.get("examples_sha256", relative),
         ]
         inferred_role = next(
-            (part for part in path.parts if part in {"ouro", "huginn", "standard"}),
+            (part for part in path.parts if part in {"ouro", "huginn", "standard", "inkling"}),
             "unknown",
         )
         role = info.get("model", inferred_role)
@@ -52,7 +54,7 @@ def load_results(root, output, *, embed_images=False):
             "label": f"{role} ({checkpoint})",
             "data": data,
         })
-    roles = {"standard": 0, "ouro": 1, "huginn": 2}
+    roles = {"standard": 0, "ouro": 1, "huginn": 2, "inkling": 3}
     runs.sort(key=lambda run: (run["data"]["task"], roles.get(run["role"], 3), run["id"]))
     for path in sorted(root.rglob("*")):
         if path.suffix.lower() not in {".png", ".gif", ".jpg", ".jpeg", ".svg"}:
@@ -74,6 +76,72 @@ def load_results(root, output, *, embed_images=False):
     return {"runs": runs, "images": images, "folder": root.name}
 
 
+def json_text(value):
+    """Escape HTML delimiters in inert JSON blocks, including saved labels."""
+    return json.dumps(
+        value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    ).replace("<", "\\u003c")
+
+
+@contextmanager
+def atomic_html(output):
+    """Keep an existing export intact if writing the replacement fails."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=output.parent,
+            prefix=f".{output.name}.", suffix=".tmp", delete=False,
+        ) as file:
+            temporary = Path(file.name)
+            yield file
+        os.replace(temporary, output)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def write_dashboard(output, bundle):
+    """Write separate data blocks instead of one enormous JavaScript statement.
+
+    Embedded galleries can exceed V8's maximum source-string size. Each run and
+    image is stored as inert JSON, outside executable scripts. Only the small
+    index is parsed at startup; metrics and image sources are loaded on demand.
+    The iterables may be generators when repairing an existing HTML export.
+    """
+    from plotly.offline import get_plotlyjs
+
+    before, after = HTML.split("__DATA_BLOCKS__", 1)
+    index = {"folder": bundle["folder"], "runs": [], "images": []}
+    with atomic_html(output) as file:
+        file.write(before.replace("__PLOTLY__", get_plotlyjs(), 1))
+
+        def data_block(element_id, value):
+            file.write(f'<script id="{element_id}" type="application/json">')
+            file.write(json_text(value))
+            file.write("</script>\n")
+
+        for number, run in enumerate(bundle["runs"]):
+            element_id = f"viewer-run-{number}"
+            data = run["data"]
+            index["runs"].append({
+                **{key: value for key, value in run.items() if key != "data"},
+                "task": data["task"],
+                "seed": data.get("seed"),
+                "info": data.get("comparison", {}),
+                "with_answer": data.get("with_answer", False),
+                "data_element": element_id,
+            })
+            data_block(element_id, data)
+        for number, image in enumerate(bundle["images"]):
+            element_id = f"viewer-image-{number}"
+            index["images"].append({"name": image["name"], "data_element": element_id})
+            data_block(element_id, image["src"])
+        data_block("viewer-index", index)
+        file.write(after)
+    return len(index["runs"]), len(index["images"])
+
+
 HTML = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Manifold evolution viewer</title><style>
@@ -90,7 +158,15 @@ label{font-weight:600}select,input[type=search]{font:inherit;padding:8px;border:
 #gallery{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}.gallery-card{padding:12px;min-width:0}.gallery-card img{width:100%;height:auto;display:block}.gallery-card p{overflow-wrap:anywhere;margin:0 0 10px}
 .hidden{display:none!important}#status{margin:12px 0;color:#526078}details{margin:12px 0}summary{cursor:pointer}.empty{padding:18px}
 @media(min-width:1550px){#plots{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:900px){#plots,#gallery{grid-template-columns:1fr}.controls{align-items:stretch}.control{flex:1 1 220px}}
-</style><script>__PLOTLY__</script></head><body>
+</style><script>
+window.addEventListener('error', event => {
+  const notice = document.getElementById('notice');
+  if (notice) {
+    notice.textContent = 'Viewer error: ' + event.message;
+    notice.classList.add('warning');
+  }
+});
+</script><script>__PLOTLY__</script></head><body>
 <header><h1>Manifold evolution</h1><p id="subtitle"></p></header><main>
 <div class="controls">
 <div class="control"><label for="task">Task</label><select id="task"></select></div>
@@ -106,7 +182,7 @@ label{font-weight:600}select,input[type=search]{font:inherit;padding:8px;border:
 <div class="control hidden" id="axis-control"><label for="axis">Within-loop horizontal axis</label><select id="axis"><option value="fraction">Fraction of loop / dense pass</option><option value="blocks">Blocks since loop / pass start</option></select></div>
 <div class="control hidden" id="search-control"><label for="search">Filter saved plots</label><input type="search" id="search" placeholder="evolution, comparisons, readout…"></div>
 </div>
-<div id="models"></div><div id="loops"></div><div id="notice" class="notice"></div>
+<div id="models"></div><div id="loops"></div><div id="notice" class="notice">Loading saved metrics…</div>
 <div id="status"></div><div id="plots"></div><div id="gallery" class="hidden"></div>
 <details><summary>Interpretation and provenance</summary><div class="notice">
 Geometry uses the saved original-activation metrics. Alignment errors use each trajectory's own training-only shared PCA basis. In within-loop mode, that basis and the shared transition maps are fitted separately within each selected loop; transitions never cross loop boundaries.
@@ -114,14 +190,40 @@ Solid distance lines are medians; dashed distance lines are p90. Solid map-error
 Relative depth normalizes each trajectory's checkpoint count. Executed-block comparison uses only identical saved four-block checkpoints. Within-loop block counts restart at one for the selected loop; they are not total compute. Huginn's prelude is excluded from a loop's local axis and included in its global block hover labels.
 Spline coordinates use the run's existing display PCA basis. Coordinate axes across models are not aligned. CKA is within-model only. Missing data is never reconstructed from three-dimensional PCA points.
 </div><div id="provenance" class="notice"></div></details>
-</main><script>
-const BUNDLE = __DATA__;
+</main>__DATA_BLOCKS__<script>
+function loadBundle() {
+  const bundle = JSON.parse(document.getElementById('viewer-index').textContent);
+  bundle.runs.forEach(run => {
+    let cached = null;
+    Object.defineProperty(run, 'data', {
+      get() {
+        if (cached === null) {
+          cached = JSON.parse(document.getElementById(run.data_element).textContent);
+        }
+        return cached;
+      }
+    });
+    run.releaseData = () => { cached = null; };
+  });
+  bundle.images.forEach(image => {
+    Object.defineProperty(image, 'src', {
+      get() {
+        return JSON.parse(document.getElementById(image.data_element).textContent);
+      }
+    });
+  });
+  return bundle;
+}
+const BUNDLE = loadBundle();
 const $ = id => document.getElementById(id);
 const colors = ['#2878b8', '#e67c20', '#2c963f', '#aa58a7', '#15a0a0', '#b06a43'];
 const selected = new Map(),
   loopSelection = new Map();
+const loopPlayers = new Map();
+const LOOP_PLAY_INTERVAL_MS = 1000;
 let currentRuns = [],
   charts = [];
+let rangeScan = null, fixedAxesCache = null;
 const array = value => Array.isArray(value) ? value : [];
 const median = values => {
   const v = values.filter(Number.isFinite).sort((a, b) => a - b);
@@ -149,13 +251,100 @@ function chosenRuns() {
   return currentRuns.filter(run => selected.get(run.id) !== false);
 }
 
+function meanGeometryActive() {
+  return $('view').value === 'within' && $('family').value === 'geometry' &&
+    Boolean($('mean-loops')?.checked);
+}
+
+function installMeanLoopToggle() {
+  const control = document.createElement('div');
+  control.id = 'mean-control';
+  control.className = 'control hidden';
+  const label = document.createElement('label');
+  const input = document.createElement('input');
+  input.id = 'mean-loops';
+  input.type = 'checkbox';
+  input.setAttribute('aria-label', 'Mean over loops');
+  input.title = 'Arithmetic mean of each saved metric at the same block position across all loops. Dense models stay unchanged.';
+  input.onchange = render;
+  label.append(input, document.createTextNode(' Mean over loops'));
+  control.append(label);
+  $('axis-control').before(control);
+}
+
+function pauseLoop(runId) {
+  const player = loopPlayers.get(runId);
+  if (!player) return;
+  clearTimeout(player.timer);
+  player.timer = null;
+  player.playing = false;
+  player.button.textContent = 'Play';
+  player.button.setAttribute('aria-pressed', 'false');
+}
+
+function pauseAllLoops() {
+  loopPlayers.forEach((player, runId) => pauseLoop(runId));
+}
+
+function playLoop(runId) {
+  const player = loopPlayers.get(runId);
+  if (!player || player.playing || player.button.disabled || meanGeometryActive()) return;
+  player.playing = true;
+  player.button.textContent = 'Pause';
+  player.button.setAttribute('aria-pressed', 'true');
+  const advance = () => {
+    if (!player.playing) return;
+    if ($('view').value !== 'within' || selected.get(runId) === false) {
+      pauseLoop(runId);
+      return;
+    }
+    // Restart at loop one after the last saved loop; other players keep their state.
+    player.slider.value = String(Number(player.slider.value) % player.count + 1);
+    loopSelection.set(runId, Number(player.slider.value));
+    player.setTitle();
+    render();
+    if (player.playing) player.timer = setTimeout(advance, LOOP_PLAY_INTERVAL_MS);
+  };
+  player.timer = setTimeout(advance, LOOP_PLAY_INTERVAL_MS);
+}
+
+function stepLoop(runId, direction) {
+  const player = loopPlayers.get(runId);
+  if (!player || player.slider.disabled || player.count < 2 || meanGeometryActive()) return false;
+  pauseLoop(runId);
+  const current = Number(player.slider.value) - 1;
+  const next = (current + direction + player.count) % player.count + 1;
+  player.slider.value = String(next);
+  loopSelection.set(runId, next);
+  player.setTitle();
+  render();
+  return true;
+}
+
+function handleLoopKey(event) {
+  if ($('view').value !== 'within' || meanGeometryActive() || event.defaultPrevented || event.isComposing ||
+      event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+  // Preserve normal typing, menu navigation, and the focused slider's arrow keys.
+  if (event.target?.isContentEditable || event.target?.closest?.('input, select, textarea')) return;
+  const shortcut = {
+    ArrowLeft: ['ouro', -1], ArrowRight: ['ouro', 1],
+    ArrowDown: ['huginn', -1], ArrowUp: ['huginn', 1],
+    '[': ['inkling', -1], ']': ['inkling', 1]
+  }[event.key];
+  if (!shortcut) return;
+  const [role, direction] = shortcut;
+  const run = chosenRuns().find(candidate => candidate.role === role);
+  if (run && stepLoop(run.id, direction)) event.preventDefault();
+}
+
 function conditionLabel(run) {
-  const info = run.data.comparison || {};
-  return `${info.prompt_format || 'legacy / unverified examples'} · ${info.with_answer ?? run.data.with_answer ? 'supplied answer' : 'answer withheld'} · seed ${run.data.seed ?? '?'} · ${(info.examples_sha256 || run.id).slice(0,10)}`;
+  const info = run.info;
+  return `${info.prompt_format || 'legacy / unverified examples'} · ${info.with_answer ?? run.with_answer ? 'supplied answer' : 'answer withheld'} · seed ${run.seed ?? '?'} · ${(info.examples_sha256 || run.id).slice(0,10)}`;
 }
 
 function updateConditions() {
-  const runs = BUNDLE.runs.filter(run => run.data.task === $('task').value),
+  BUNDLE.runs.filter(run => run.task !== $('task').value).forEach(run => run.releaseData());
+  const runs = BUNDLE.runs.filter(run => run.task === $('task').value),
     groups = new Map();
   runs.forEach(run => {
     if (!groups.has(run.group)) groups.set(run.group, run);
@@ -166,6 +355,8 @@ function updateConditions() {
 }
 
 function updateRuns() {
+  pauseAllLoops();
+  loopPlayers.clear();
   currentRuns = BUNDLE.runs.filter(run => run.group === $('condition').value);
   $('models').replaceChildren();
   $('loops').replaceChildren();
@@ -179,6 +370,12 @@ function updateRuns() {
     input.checked = selected.get(run.id);
     input.onchange = () => {
       selected.set(run.id, input.checked);
+      const player = loopPlayers.get(run.id);
+      if (player) {
+        if (!input.checked) pauseLoop(run.id);
+        player.slider.disabled = !input.checked || !player.count;
+        player.button.disabled = !input.checked || player.count < 2;
+      }
       updateFeatures();
       render();
     };
@@ -187,7 +384,7 @@ function updateRuns() {
     box.append(label);
     box.title = run.id;
     $('models').append(box);
-    if (['ouro', 'huginn'].includes(run.role)) {
+    if (['ouro', 'huginn', 'inkling'].includes(run.role)) {
       const loops = array(run.data.within_loops?.loops),
         control = document.createElement('div');
       control.className = 'loop-control';
@@ -199,7 +396,7 @@ function updateRuns() {
       slider.max = Math.max(1, loops.length);
       slider.step = 1;
       slider.value = loopSelection.get(run.id) || 1;
-      slider.disabled = !loops.length;
+      slider.disabled = !loops.length || selected.get(run.id) === false;
       const setTitle = () => {
         title.textContent = loops.length ?
           `${run.label}: loop ${slider.value} / ${loops.length}` :
@@ -208,11 +405,28 @@ function updateRuns() {
       setTitle();
       slider.setAttribute('aria-label', run.label + ' loop');
       slider.oninput = () => {
+        pauseLoop(run.id);
         loopSelection.set(run.id, Number(slider.value));
         setTitle();
         render();
       };
-      control.append(title, slider);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = 'Play';
+      button.disabled = loops.length < 2 || selected.get(run.id) === false;
+      button.setAttribute('aria-label', run.label + ' loop playback');
+      button.setAttribute('aria-pressed', 'false');
+      loopPlayers.set(run.id, {
+        button, slider, setTitle, count: loops.length, timer: null, playing: false
+      });
+      button.onclick = () => {
+        if (loopPlayers.get(run.id).playing) pauseLoop(run.id);
+        else playLoop(run.id);
+      };
+      const shortcuts = document.createElement('small');
+      shortcuts.textContent = run.role === 'ouro' ?
+        '← Previous loop · → Next loop' : run.role === 'huginn' ? '↓ Previous loop · ↑ Next loop' : '[ Previous loop · ] Next loop';
+      control.append(title, slider, button, shortcuts);
       $('loops').append(control);
     }
   });
@@ -265,7 +479,7 @@ function datasets() {
   runs.forEach(run => {
     let data = run.data;
     if (view === 'executed') data = data.matched_blocks;
-    if (view === 'within' && ['ouro', 'huginn'].includes(run.role)) {
+    if (view === 'within' && ['ouro', 'huginn', 'inkling'].includes(run.role)) {
       data = array(data.within_loops?.loops).find(row => row.loop === (loopSelection.get(run
         .id) || 1));
       if (!data) {
@@ -309,8 +523,9 @@ function axisTitle() {
     native: 'Native checkpoint (loop / dense layer)',
     relative: 'Fraction of native analysis depth',
     executed: 'Executed transformer blocks (proxy for compute)',
-    within: $('axis').value === 'fraction' ? 'Fraction of selected loop / dense pass' :
-      'Blocks since selected loop / dense pass start'
+    within: $('axis').value === 'fraction' ?
+      (meanGeometryActive() ? 'Fraction of a loop / dense pass' : 'Fraction of selected loop / dense pass') :
+      (meanGeometryActive() ? 'Blocks since loop / dense pass start' : 'Blocks since selected loop / dense pass start')
   })[$('view').value];
 }
 
@@ -337,7 +552,101 @@ function line(item, values, suffix = '', dash = 'solid', transition = false) {
   };
 }
 
+function panelRangeKey(title) {
+  // Per-model panel titles display the chosen loop, but share one scale across loops.
+  return title.replace(/ · loop \d+(?= —|$)/g, '');
+}
+
+function extendRange(bounds, axis, values) {
+  for (const value of array(values)) {
+    if (!Number.isFinite(value)) continue;
+    if (!bounds[axis]) bounds[axis] = [value, value];
+    else {
+      bounds[axis][0] = Math.min(bounds[axis][0], value);
+      bounds[axis][1] = Math.max(bounds[axis][1], value);
+    }
+  }
+}
+
+function collectPanelRanges(title, traces) {
+  const key = panelRangeKey(title);
+  if (!rangeScan.has(key)) rangeScan.set(key, {});
+  const bounds = rangeScan.get(key);
+  traces.forEach(trace => {
+    if (trace.type === 'scatter3d') {
+      ['x', 'y', 'z'].forEach(axis => extendRange(bounds, 'scene_' + axis, trace[axis]));
+    } else if (trace.type === 'heatmap') {
+      // Its depth coordinates already stay constant; keep the color scale stable too.
+      array(trace.z).forEach(row => extendRange(bounds, 'color', row));
+    } else extendRange(bounds, 'y', trace.y);
+  });
+}
+
+function paddedRange(bounds) {
+  const [minimum, maximum] = bounds;
+  const padding = (maximum - minimum || Math.abs(minimum) || 1) * 0.05;
+  return [minimum - padding, maximum + padding];
+}
+
+function prepareFixedAxes(items, draw) {
+  if ($('view').value !== 'within') return;
+  const key = JSON.stringify([
+    $('task').value, $('condition').value, $('family').value, $('feature').value,
+    $('axis').value, items.map(item => item.run.id)
+  ]);
+  if (fixedAxesCache?.key === key) return;
+  // Run the existing trace builders over every loop without creating any plots.
+  const allLoops = items.flatMap(item => {
+    if (!['ouro', 'huginn', 'inkling'].includes(item.run.role)) return [item];
+    return array(item.run.data.within_loops?.loops).map(data => {
+      const length = count(data);
+      return {
+        ...item, data, length, label: item.run.label,
+        x: Array.from({length}, (_, i) => $('axis').value === 'fraction' ? (i + 1) / length : i + 1),
+        hover: data.depth_names || item.hover
+      };
+    });
+  });
+  const bounds = new Map();
+  rangeScan = bounds;
+  try {
+    draw(allLoops);
+  } finally {
+    rangeScan = null;
+  }
+  fixedAxesCache = {key, bounds};
+}
+
+function applyFixedAxes(title, traces, layout) {
+  if ($('view').value !== 'within') return;
+  const bounds = fixedAxesCache?.bounds.get(panelRangeKey(title));
+  if (!bounds) return;
+  if (bounds.y && !layout.yaxis.range) {
+    layout.yaxis = {...layout.yaxis, range: paddedRange(bounds.y), autorange: false};
+  }
+  if (layout.scene) {
+    ['x', 'y', 'z'].forEach(axis => {
+      if (bounds['scene_' + axis]) {
+        const name = axis + 'axis';
+        layout.scene[name] = {
+          ...layout.scene[name], range: paddedRange(bounds['scene_' + axis]), autorange: false
+        };
+      }
+    });
+  }
+  if (bounds.color) traces.forEach(trace => {
+    if (trace.type === 'heatmap' && trace.zmin == null && trace.zmax == null) {
+      [trace.zmin, trace.zmax] = paddedRange(bounds.color);
+      trace.zauto = false;
+    }
+  });
+}
+
 function panel(title, traces, extra = {}, large = false) {
+  if (rangeScan !== null) {
+    collectPanelRanges(title, traces);
+    return;
+  }
   const box = document.createElement('section');
   box.className = 'panel' + (large ? ' large' : '');
   const heading = document.createElement('h2');
@@ -389,6 +698,7 @@ function panel(title, traces, extra = {}, large = false) {
     target.remove();
     return;
   }
+  applyFixedAxes(title, traces, layout);
   charts.push(target);
   Plotly.newPlot(target, traces, layout, {
     responsive: true,
@@ -397,6 +707,18 @@ function panel(title, traces, extra = {}, large = false) {
       format: 'png',
       scale: 2
     }
+  });
+}
+
+function geometryValues(item, selectValues) {
+  // The bounds scan still uses individual loops, preserving the existing fixed scales.
+  if (!meanGeometryActive() || rangeScan !== null || !['ouro', 'huginn', 'inkling'].includes(item.run.role)) {
+    return selectValues(item.data);
+  }
+  const series = array(item.run.data.within_loops?.loops).map(selectValues);
+  return Array.from({length: item.length}, (_, block) => {
+    const values = series.map(loop => loop[block]).filter(Number.isFinite);
+    return values.length ? values.reduce((total, value) => total + value, 0) / values.length : null;
   });
 }
 
@@ -427,16 +749,28 @@ function geometry(items) {
   panels.forEach(([title, field, source]) => {
     const traces = [];
     items.forEach(item => {
-      const rows = source === 'geometry' ? item.data.geometry.per_depth : curve(item.data)
-        ?.per_depth;
-      if (!rows?.length) return;
+      let display = item;
+      if (meanGeometryActive() && rangeScan === null && ['ouro', 'huginn', 'inkling'].includes(item.run.role)) {
+        const loops = array(item.run.data.within_loops?.loops).length;
+        display = {
+          ...item,
+          label: item.run.label + ' · mean over ' + loops + ' loops',
+          hover: Array.from({length: item.length}, (_, i) =>
+            'Block ' + (i + 1) + ' · mean across ' + loops + ' loops (finite metric values)')
+        };
+      }
+      const addTrace = (statistic, suffix, dash) => {
+        const values = geometryValues(item, data => {
+          const rows = source === 'geometry' ? data.geometry.per_depth : curve(data)?.per_depth || [];
+          return rows.map(row => source === 'thickness' ? row.thickness?.[field]?.[statistic] ?? null :
+            source === 'curvature' ? median(array(row[field])) : row[field] ?? null);
+        });
+        if (values.some(Number.isFinite)) traces.push(line(display, values, suffix, dash));
+      };
       if (source === 'thickness') {
-        traces.push(line(item, rows.map(row => row.thickness?.[field]?.median),
-          ' · median'));
-        traces.push(line(item, rows.map(row => row.thickness?.[field]?.p90), ' · p90',
-          'dash'));
-      } else traces.push(line(item, rows.map(row => source === 'curvature' ? median(array(
-        row[field])) : row[field] ?? null)));
+        addTrace('median', ' · median', 'solid');
+        addTrace('p90', ' · p90', 'dash');
+      } else addTrace(null, '', 'solid');
     });
     panel(title, traces);
   });
@@ -661,6 +995,8 @@ function gallery() {
 }
 
 function render() {
+  const meanGeometry = meanGeometryActive();
+  if ($('view').value !== 'within' || meanGeometry) pauseAllLoops();
   charts.forEach(chart => Plotly.purge(chart));
   charts = [];
   $('plots').replaceChildren();
@@ -670,7 +1006,8 @@ function render() {
   $('gallery').classList.toggle('hidden', !isGallery);
   $('search-control').classList.toggle('hidden', !isGallery);
   $('axis-control').classList.toggle('hidden', view !== 'within');
-  $('loops').classList.toggle('hidden', view !== 'within');
+  $('loops').classList.toggle('hidden', view !== 'within' || meanGeometry);
+  $('mean-control').classList.toggle('hidden', view !== 'within' || $('family').value !== 'geometry');
   $('models').classList.toggle('hidden', isGallery);
   $('condition').disabled = isGallery;
   ['family', 'feature'].forEach(id => $(id).disabled = isGallery);
@@ -688,12 +1025,14 @@ function render() {
     native: 'Recurrent runs: completed loops. Dense runs: transformer layers. Each run uses its own native checkpoint index.',
     relative: 'Each run is normalized by its own native analysis depth. This is not a compute-matched axis.',
     executed: 'Equal four-block checkpoints; transition errors cover equal four-block intervals.',
-    within: 'Choose a loop independently for each recurrent model. Compare its block-by-block trajectory with the dense model’s layer-by-layer pass. Changing the slider selects a saved loop; it does not change the inference loop budget.'
+    within: 'Choose a loop independently for each recurrent model. Compare its block-by-block trajectory with the dense model’s layer-by-layer pass. Changing the slider selects a saved loop; it does not change the inference loop budget. Y-axis limits cover all saved loops of the selected models.'
   })[view];
   const interval = view === 'executed' ? 'Four-block intervals.' : view === 'within' ?
     'One-block intervals within the selected loop / dense pass.' :
     'Native intervals span one whole recurrent loop or one dense layer.';
-  $('notice').textContent = [explanation, $('family').value === 'transitions' ? interval +
+  const meanNotice = meanGeometry ?
+    'Mean over loops: each metric is averaged at corresponding local block positions; dense-model curves are unchanged. Curvature uses the mean of per-loop medians; dashed distances use the mean of per-loop p90 values. Metrics are not recomputed from averaged activations.' : '';
+  $('notice').textContent = [meanGeometry ? meanNotice : explanation, $('family').value === 'transitions' ? interval +
     ' Alignment bases and maps are fitted separately for each trajectory.' : '', ...warnings
   ].filter(Boolean).join('\n');
   $('notice').classList.toggle('warning', warnings.length > 0);
@@ -703,20 +1042,23 @@ function render() {
     .comparison || {
       note: 'No comparable-example fingerprint; isolated legacy file.'
     })).join('\n\n');
-  ({
+  const draw = ({
     geometry,
     transitions,
     dimensions,
     cka,
     splines,
     topology
-  })[$('family').value](items);
+  })[$('family').value];
+  prepareFixedAxes(items, draw);
+  draw(items);
   if (!$('plots').children.length) $('plots').textContent =
     'No metrics available for this selection.';
 }
+installMeanLoopToggle();
 $('subtitle').textContent = BUNDLE.folder +
   ' · interactive metrics from saved JSON · no model inference';
-options($('task'), [...new Set(BUNDLE.runs.map(run => run.data.task))].sort().map(task => [task,
+options($('task'), [...new Set(BUNDLE.runs.map(run => run.task))].sort().map(task => [task,
   task
 ]));
 if (!BUNDLE.runs.length) {
@@ -729,6 +1071,8 @@ $('task').onchange = updateConditions;
 $('condition').onchange = updateRuns;
 ['view', 'family', 'feature', 'axis'].forEach(id => $(id).onchange = render);
 $('search').oninput = gallery;
+window.addEventListener('pagehide', pauseAllLoops);
+window.addEventListener('keydown', handleLoopKey);
 updateConditions();
 </script></body></html>'''
 
@@ -754,17 +1098,8 @@ def main(argv=None):
     if output.suffix.lower() != ".html":
         parser.error("--output must end in .html.")
     try:
-        from plotly.offline import get_plotlyjs
-
         bundle = load_results(root, output, embed_images=args.embed_images)
-        # Prevent a saved label containing </script> from terminating the data script.
-        payload = json.dumps(
-            bundle, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-        ).replace("<", "\\u003c")
-        before, after = HTML.split("__DATA__", 1)
-        page = before.replace("__PLOTLY__", get_plotlyjs(), 1) + payload + after
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(page, encoding="utf-8")
+        write_dashboard(output, bundle)
     except (OSError, ValueError, ImportError) as error:
         parser.error(str(error))
     print(

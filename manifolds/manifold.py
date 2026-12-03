@@ -22,6 +22,7 @@ MODEL_DIRECTORIES = {
     "ouro": "ouro-2.6b",
     "huginn": "huginn",
     "standard": "qwen3-4b-base",
+    "inkling": "inkling-2-mini",
 }
 LOOPED_MODELS = {"ouro", "huginn"}
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -32,8 +33,10 @@ CHAT_INSTRUCTIONS = {
 }
 
 
-def build_weekdays():
-    """Use eight sentence completions per start, offset, and direction."""
+def build_weekdays(max_offset=7):
+    """Use eight completions per start, offset 0..max_offset, and direction."""
+    if not 0 <= max_offset <= 7:
+        raise ValueError("Weekday maximum offset must be between 0 and 7.")
     numbers = ["zero", "one", "two", "three", "four", "five", "six", "seven"]
     prompts, labels = [], []
     for start, day in enumerate(DAYS):
@@ -43,7 +46,7 @@ def build_weekdays():
             relative = "earlier" if sign < 0 else "later"
             synonym = "prior to" if sign < 0 else "following"
             movement = "backward" if sign < 0 else "forward"
-            for count in range(8):
+            for count in range(max_offset + 1):
                 answer = (start + sign * count) % len(DAYS)
                 unit = "day" if count == 1 else "days"
                 spelled = numbers[count].capitalize()
@@ -202,6 +205,16 @@ EXPERIMENTS = {
     "mod7": (build_mod7, "answer"),
     "age": (build_age, "answer"),
 }
+
+
+def build_task(name, args):
+    """Apply the same task settings in every model's collection path."""
+    builder = EXPERIMENTS[name][0]
+    if name == "weekdays":
+        return builder(args.weekday_max_offset)
+    if name in FIXED_REASONING_TASKS:
+        return builder()
+    return builder(args.hops, args.samples_per_hop, args.seed)
 
 
 # Primary colors remain first; additional views reuse the same projection.
@@ -1761,7 +1774,7 @@ def plot(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--model", choices=("ouro", "huginn", "standard"), default="ouro"
+        "--model", choices=("ouro", "huginn", "standard", "inkling"), default="ouro"
     )
     parser.add_argument("--model-dir", type=Path)
     parser.add_argument(
@@ -1779,6 +1792,13 @@ def main(argv=None):
         "--with-answer",
         action="store_true",
         help="Append the gold answer and analyze its final token as a geometry control.",
+    )
+    parser.add_argument(
+        "--weekday-max-offset",
+        type=int,
+        choices=range(8),
+        default=7,
+        help="Largest weekday offset in either direction (0-7, default 7).",
     )
     parser.add_argument(
         "--hops",
@@ -1837,7 +1857,7 @@ def main(argv=None):
     parser.add_argument(
         "--device-map",
         choices=("auto",),
-        help="Split a standard checkpoint across the CUDA GPUs visible on this node.",
+        help="Split a standard checkpoint across visible CUDA GPUs. Inkling automatically offloads using its memory budgets.",
     )
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"))
     parser.add_argument("--max-tokens", type=int, default=1024)
@@ -1847,7 +1867,26 @@ def main(argv=None):
         type=Path,
         help="Output parent within manifolds/; model/task subfolders added. Existing task results are replaced.",
     )
+    parser.add_argument(
+        "--inkling-gpu-memory", default="12GiB",
+        help="Inkling GPU placement budget, with headroom for a 16 GB GPU.",
+    )
+    parser.add_argument(
+        "--inkling-cpu-memory", default="64GiB",
+        help="Inkling CPU placement budget; allocate sufficient host RAM separately.",
+    )
     args = parser.parse_args(argv)
+    if args.model == "inkling":
+        import sys
+
+        if "--loop-readout" in (argv if argv is not None else sys.argv[1:]):
+            parser.error("Inkling supports geometry only; native loop readouts are not implemented.")
+        if __package__:
+            from .inkling import collect
+        else:
+            from inkling import collect
+        collect(args, sys.modules[__name__], parser)
+        return
     if args.within_loop_evolution:
         args.evolution = True
     if args.match_blocks is not None:
@@ -1896,13 +1935,8 @@ def main(argv=None):
         except ValueError as error:
             parser.error(str(error))
         print(f"Preparing {name} prompts...", flush=True)
-        builder = EXPERIMENTS[name][0]
         try:
-            prompts, labels = (
-                builder()
-                if name in FIXED_REASONING_TASKS
-                else builder(args.hops, args.samples_per_hop, args.seed)
-            )
+            prompts, labels = build_task(name, args)
         except ValueError as error:
             parser.error(f"{name}: {error}")
         label = args.label or EXPERIMENTS[name][1]
@@ -1975,6 +2009,7 @@ def main(argv=None):
         "dtype": args.dtype,
         "seed": args.seed,
         "max_tokens": args.max_tokens,
+        "weekday_max_offset": args.weekday_max_offset,
     }
     if args.device_map:
         run["device_map"] = model.hf_device_map

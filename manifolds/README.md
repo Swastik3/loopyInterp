@@ -12,18 +12,22 @@
 
 ## Run
 
-After installing dependencies and downloading all four checkpoints, run the complete supplied-answer pipeline:
+After installing dependencies and downloading all five checkpoints, run the complete supplied-answer pipeline:
 
 ```bash
-bash manifolds/run_all.sh "/scratch0/$USER/models"
+INKLING_PYTHON="$PWD/.venv-inkling/bin/python" \
+  bash manifolds/run_all.sh "/scratch0/$USER/models"
 ```
 
-This runs weekdays, mod7, and age sequentially on Ouro (4 loops), Huginn (32 loops), Qwen3-4B-Base, and Llama-3.2-3B Base. It collects within-loop evolution for both recurrent models, generates comparisons for each dense baseline, creates all individual PCA viewers, and builds `manifolds/results_all/plot_viewer.html`. All runs use raw prompts with supplied answers. The shared executed-block grid ends at 28 to accommodate Llama; Qwen's native trajectory still contains all 36 layers.
+This runs weekdays, mod7, and age sequentially on Ouro (4 loops), Huginn (32 loops), Qwen3-4B-Base, Llama-3.2-3B Base, and Inkling 2 Mini (3 loops). It collects within-loop evolution for all three recurrent models, generates comparisons for each dense baseline, creates all individual PCA viewers, and builds `manifolds/results_all/plot_viewer.html`. All runs use raw prompts with supplied answers. The shared executed-block grid ends at 28 to accommodate Llama; Qwen's native trajectory still contains all 36 layers.
 
-The optional second argument selects an output directory inside `manifolds/`. Paths may contain spaces and relative paths are resolved from your calling directory. With no arguments, models are read from the repository's `models/`. Activate the project environment first; `PYTHON_BIN=python3.10` can select another interpreter. Existing model/task result folders at the destination are replaced by collection. Qwen and Llama outputs remain separate, and comparison PNGs stay inside the same output parent.
+`run_all.sh` uses weekday offsets −2, −1, 0, 1, and 2 (336 prompts, retaining both zero-day phrasings) and one addition/subtraction operation for mod7 (100 prompts). Age is unchanged. Standalone runs retain the full weekday dataset and default mod7 operation counts; use `--weekday-max-offset 2 --hops 1` to select the pipeline settings manually.
+
+The optional second argument selects an output directory inside `manifolds/`. Paths may contain spaces and relative paths are resolved from your calling directory. With no arguments, models are read from the repository's `models/`. Activate the original project environment first; `PYTHON_BIN=python3.10` can select another interpreter. Point `INKLING_PYTHON` at the separate Inkling environment described below. Both environments are checked before any inference starts. Existing model/task result folders at the destination are replaced by collection. Qwen and Llama outputs remain separate, and comparison PNGs stay inside the same output parent.
 
 ```bash
-bash manifolds/run_all.sh "/scratch0/$USER/models" manifolds/results_new
+INKLING_PYTHON="$PWD/.venv-inkling/bin/python" \
+  bash manifolds/run_all.sh "/scratch0/$USER/models" manifolds/results_new
 ```
 
 Use Python 3.10–3.12 and the CUDA build of Torch appropriate for your GPU. Run from the repository root with your environment activated.
@@ -50,7 +54,7 @@ python manifolds/manifold.py --model standard \
   --output manifolds/results_answer
 ```
 
-Omitting `--manifold`, or selecting `all`, runs all three tasks. Defaults are Ouro at four loops, Huginn at 32, and standard models at one pass. Default checkpoint directories are `models/ouro-2.6b/`, `models/huginn/`, and `models/qwen3-4b-base/`. `--model-dir` supports custom locations and compatible older checkpoints.
+Omitting `--manifold`, or selecting `all`, runs all three tasks. Defaults are Ouro at four loops, Huginn at 32, Inkling at three, and standard models at one pass. Default checkpoint directories are `models/ouro-2.6b/`, `models/huginn/`, `models/inkling-2-mini/`, and `models/qwen3-4b-base/`. `--model-dir` supports custom locations and compatible older checkpoints.
 
 `--capture loops` observes the last shared block per loop. `--capture blocks` observes every recurrent block using the loaded layer count. Standard capture observes each transformer layer, with `--layers-path` available for other layouts.
 
@@ -80,7 +84,7 @@ Weekdays and age use fixed datasets and ignore `--hops` and `--samples-per-hop`.
 
 Mod7 shows exactly the requested number of additions/subtractions, with starts 0–6 and operands 1–6. `(5+5-2) mod 7 = ` expects `1`. Defaults are `--hops 1 2 4 8 --samples-per-hop 100 --seed 42`. Counts can be 0–9 and require at least seven samples each. Multiples of seven give balanced residues. Programs and starts are paired across counts. Readouts are grouped by count.
 
-Final predictions are scored on all models when the answer is withheld. Digit scoring accepts equivalent bare and leading-space single-token variants, with tokenizer-specific separator handling recorded in metadata. Weekday scoring completes the first answer word and accepts whitespace/case variants. Its probability and rank diagnostics use accepted weekday-start tokens. Valid-answer choice selects among allowed answers by summed token probability.
+Final predictions are scored on Ouro, Huginn, and standard models when the answer is withheld. Inkling currently produces geometry only. Digit scoring accepts equivalent bare and leading-space single-token variants, with tokenizer-specific separator handling recorded in metadata. Weekday scoring completes the first answer word and accepts whitespace/case variants. Its probability and rank diagnostics use accepted weekday-start tokens. Valid-answer choice selects among allowed answers by summed token probability.
 
 Ouro readouts apply final normalization and the vocabulary head after each completed loop. Huginn uses its native full-sequence coda readout. Outputs include probability, reciprocal rank, and full-vocabulary `KL(loop || final)` curves. The final predicted token is determined separately for each prompt. Supplied-answer runs skip scoring and readouts.
 
@@ -146,6 +150,16 @@ Open `manifolds/results_answer/plot_viewer.html` in a browser. It recursively lo
 
 The HTML embeds Plotly and all metrics, so interactive plots work offline. Gallery images normally remain linked to their files; use `--embed-images` for a larger HTML that also includes the images. `--output /path/to/plots.html` chooses a different filename. The existing `viewer.py` remains the individual PCA point-cloud viewer.
 
+Large exports keep each run and image in a separate data block. Task menus initialize from a small index, metrics load for the selected task, and embedded gallery image sources load on demand. This also supports exports larger than the JavaScript engine's single-string limit. A loading message appears during startup, and script errors are displayed in the page.
+
+In the within-loop comparison, Ouro, Huginn, and Inkling each have an independent Play/Pause button. Playback advances once per second and cycles from the final saved loop back to loop one. Moving a slider pauses its model. Changing the task, condition, or depth view pauses playback; deselecting a model pauses that model. Feature and plot selections can change while playback continues.
+
+Keyboard steps in this view are **← / → for Ouro**, **↓ / ↑ for Huginn**, and **[ / ] for Inkling** (previous / next loop). A step pauses only that model and wraps at either end. Shortcuts leave focused inputs, sliders, dropdown menus, and editable text alone, and apply only to selected models with within-loop data.
+
+Within-loop metric plots keep the same y-axis limits during playback and manual stepping. Limits cover every saved loop of the selected recurrent models and the selected dense baselines, including dashed summary curves. Per-model spline coordinate axes and curvature color scales also stay fixed across loops. Changing the task, feature, plot family, selected models, or axis mode recomputes the limits.
+
+Within-loop **Geometry** has a **Mean over loops** toggle. Each recurrent model's metric is averaged across all saved loops at corresponding local block positions, ignoring missing/nonfinite values; dense-model curves stay unchanged. This averages the saved metrics, not activations. Curvature is the mean of the per-loop median curvature, and distance summaries average the per-loop median and p90 separately. The existing y-axis limits remain fixed across single-loop and mean views. Playback pauses and individual loop controls hide while the mean is displayed; turning it off restores the selected loops.
+
 For the within-loop comparison, add `--within-loop-evolution` to each recurrent collection command. This implies `--evolution` and analyzes every core block of every loop, captured in the same forward pass. Each recurrent model gets an independent slider selecting its saved loop, compared against the dense model's full layer trajectory. Ordinary PCA plots, native loop metrics, and loop readouts keep their original checkpoints. Raw activations remain in CPU RAM; collecting all core blocks increases CPU memory and analysis time. Only metrics and projected curves are saved.
 
 ```bash
@@ -168,3 +182,28 @@ Only matching ordered examples, labels, seeds, prompt mode, and supplied-answer 
 ## GPU memory
 
 Qwen3-4B-Base uses about 8 GB for BF16/FP16 weights, plus inference memory depending on input length. Use `--dtype float16` when BF16 is unavailable. For larger standard models across GPUs, install Accelerate and use `--device cuda --device-map auto`. Inference handles one prompt at a time without KV caching.
+
+
+## Inkling 2 Mini
+
+The download script includes `thinkingmachines/Inkling-2-Mini` in `models/inkling-2-mini/`. Use `--model inkling`. The released checkpoint runs three passes through layers 7–18, after six prelude layers and before six coda layers. Native captures are the last core layer in each pass. Block capture observes all 12 core layers per pass. Matched depth includes the prelude and excludes the coda (42 available executed layers). Capture records the returned partial block sum, not a conventional cumulative residual stream; this distinction is saved in metadata.
+
+Use a separate Python 3.10–3.12 environment: the existing pinned Transformers 4.55.4 does not support Inkling. `requirements-inkling.txt` pins Transformers 5.25.0, which includes `Inkling2LoopForConditionalGeneration`, and installs the capture, analysis, and plotting dependencies. Keep the original Ouro/Huginn environment unchanged:
+
+```bash
+python3 -m venv .venv-inkling
+source .venv-inkling/bin/activate
+python -m pip install -r manifolds/requirements-inkling.txt
+python manifolds/manifold.py --model inkling \
+  --model-dir "/scratch0/$USER/models/inkling-2-mini" \
+  --manifold weekdays mod7 age --with-answer --loops 3 \
+  --match-blocks 28 --within-loop-evolution --output manifolds/results_all
+```
+
+The Hugging Face loader dequantizes the released NVFP4/MXFP8 checkpoint. It can therefore require roughly 53 GB for BF16 weights before runtime/loading overhead. Allocate generous host RAM (96–128 GB recommended for this path). Default placement budgets are `--inkling-gpu-memory 12GiB --inkling-cpu-memory 64GiB`; these are placement limits, not scheduler RAM allocations. CPU/disk offloading is enabled automatically with CUDA. This is module offloading, not selective expert caching. Actual speed and 16 GB GPU operation require a hardware smoke run; neither has been validated here. GGUF/llama.cpp expert caching is a different backend and is not used by this capture adapter.
+
+Inkling currently produces geometry outputs only, including native, matched and within-loop evolution, and supports supplied-answer or withheld-answer prompts. Accuracy and native intermediate coda readouts are not implemented: the coda consumes multiple block states, so applying only the vocabulary head would be incorrect. Its normal backbone still executes the native coda once; no vocabulary logits are allocated for geometry. `--loops` is restricted to three for the released checkpoint.
+
+`run_all.sh` includes Inkling, its PCA viewers and four-model comparisons. Return to the original project environment, then set `INKLING_PYTHON="$PWD/.venv-inkling/bin/python"` when running it. All five checkpoints must be present. Before any model runs, the script checks the Inkling class plus Torch, Accelerate, NumPy, SciPy, scikit-learn, Matplotlib, Plotly, and tqdm in that interpreter. If `INKLING_PYTHON` is unset, it checks the selected project interpreter instead; the original pinned environment will fail this check. Allocate the host RAM required above before launching the whole pipeline. The dashboard recognizes Inkling as recurrent and includes loop selection, playback, mean-over-loops geometry, and fixed scales. Existing exported HTML files require regeneration to add new Inkling results.
+
+Sources: https://huggingface.co/docs/transformers/main/model_doc/inkling2_loop and https://huggingface.co/thinkingmachines/Inkling-2-Mini.

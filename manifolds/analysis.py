@@ -269,7 +269,7 @@ def curve_definitions(task, labels):
         return [
             ("Answer", "answer", np.arange(len(labels))),
             ("Start", "start_day_idx", np.arange(len(labels))),
-            ("Answer, offsets 1–6", "answer", nonidentity),
+            ("Answer, nonidentity offsets", "answer", nonidentity),
         ]
     if task in {"mod7", "age"}:
         return [
@@ -887,6 +887,7 @@ def comparison_metadata(task, prompts, labels, run, *, source_prompts=None):
         "prelude_blocks": run.get("prelude_blocks", 0),
         "architecture": run.get("architecture"),
         "pca_basis": run.get("pca_basis", "final"),
+        **({"capture_state": run["capture_state"]} if "capture_state" in run else {}),
     }
     if prompt_format == "chat_template" or with_answer:
         rendered = json.dumps(prompts, ensure_ascii=False, separators=(",", ":"))
@@ -974,8 +975,8 @@ def save_evolution(
 
 
 def load_comparison(paths):
-    if not 2 <= len(paths) <= 3:
-        raise ValueError("Supply one standard run and one or two recurrent runs.")
+    if not 2 <= len(paths) <= 4:
+        raise ValueError("Supply one standard run and up to three recurrent runs.")
     runs = []
     for path in paths:
         with path.open(encoding="utf-8") as file:
@@ -1022,14 +1023,14 @@ def load_comparison(paths):
     if (
         roles.count("standard") != 1
         or len(set(roles)) != len(roles)
-        or set(roles) - {"standard", "ouro", "huginn"}
+        or set(roles) - {"standard", "ouro", "huginn", "inkling"}
     ):
         raise ValueError(
-            "Supply one standard run and at most one run each for Ouro and Huginn."
+            "Supply one standard run and at most one run each for Ouro, Huginn, and Inkling."
         )
     return sorted(
         runs,
-        key=lambda run: ("standard", "ouro", "huginn").index(
+        key=lambda run: ("standard", "ouro", "huginn", "inkling").index(
             run["comparison"]["model"]
         ),
     )
