@@ -1879,6 +1879,11 @@ def main(argv=None):
     if args.model == "inkling":
         import sys
 
+        if sys.version_info < (3, 11):
+            parser.error(
+                "Inkling requires Python 3.11+; use its separate environment. "
+                f"Selected interpreter is Python {sys.version.split()[0]}."
+            )
         if "--loop-readout" in (argv if argv is not None else sys.argv[1:]):
             parser.error("Inkling supports geometry only; native loop readouts are not implemented.")
         if __package__:

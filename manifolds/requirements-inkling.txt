@@ -1,3 +1,4 @@
+# Python 3.11-3.12. Transformers 5.25.0 requires Python >=3.11.
 # Separate environment for Inkling; preserve the Ouro/Huginn requirements.
 # Install the CUDA build of Torch appropriate for your GPU.
 torch>=2.6

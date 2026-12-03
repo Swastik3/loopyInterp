@@ -39,6 +39,14 @@ case "$inkling_python" in
     /* | [A-Za-z]:/*) ;;
     *) inkling_python="$PWD/$inkling_python" ;;
 esac
+"$inkling_python" -c '
+import sys
+if sys.version_info < (3, 11):
+    raise SystemExit(
+        "Inkling requires Python 3.11+; create a new environment with python3.11. "
+        f"Selected interpreter is Python {sys.version.split()[0]}."
+    )
+'
 if ! "$inkling_python" -c 'from transformers import Inkling2LoopForConditionalGeneration; import accelerate, matplotlib, numpy, plotly, scipy, sklearn, torch; from tqdm.auto import tqdm'; then
     echo "Inkling dependencies are missing. Install manifolds/requirements-inkling.txt in the INKLING_PYTHON environment." >&2
     exit 1
