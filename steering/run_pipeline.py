@@ -12,11 +12,16 @@ Baseline (per model x behavior):
   Generate on the 50 held-out CAA open-ended test questions under three conditions
   (no system prompt / matching / not_matching), judge, and summarize.
 
-Generation runs on the GPU; judging for a finished (model, behavior) runs in a background
-thread while the next one generates. Every stage is resumable: finished files are skipped.
+For every (stage, behavior): generate -> cache activations for all responses (activations.py)
+-> judge in a background thread while the next behavior generates. Everything is resumable:
+finished generations / activations / summaries are skipped.
 
-Usage:
-  python run_pipeline.py --out_dir /workspace/loopy/runs/v1
+Output: <out_dir>/{baseline,dataset}/<model>/<behavior>/
+          generations.jsonl, summary.json, [train.json, val.json], activations/
+        <out_dir>/{config,REPORT,DONE}_<model>.*
+
+Usage (one model per process; the two models need different transformers versions):
+  python run_pipeline.py --model ouro --out_dir /workspace/loopy/runs/v1
 """
 from __future__ import annotations
 
@@ -30,12 +35,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import torch
 from tqdm import tqdm
 
 from behavior_prompts import BEHAVIOR_SCALES, BEHAVIOR_SYSTEM_PROMPTS, BEHAVIORS
+from activations import ActivationCacher
 from judge import JUDGE_MODEL, REASONING_EFFORT, judge_all
-from models import NUM_STEPS, LoopedLM, strip_mcqa_choices
+from models import MODEL_IDS, NUM_STEPS, LoopedLM, strip_mcqa_choices
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
 log = logging.getLogger("pipeline")
@@ -216,7 +221,7 @@ def finish_baseline(path_dir: Path, rows: list[dict], behavior: str, args) -> di
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out_dir", required=True)
-    ap.add_argument("--models", nargs="+", default=["ouro", "huginn"])
+    ap.add_argument("--model", required=True, choices=list(MODEL_IDS))
     ap.add_argument("--behaviors", nargs="+", default=BEHAVIORS)
     ap.add_argument("--stages", nargs="+", default=["baseline", "dataset"], choices=["baseline", "dataset"])
     ap.add_argument("--n_questions", type=int, default=300)
@@ -226,6 +231,9 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.7)
     ap.add_argument("--top_p", type=float, default=0.9)
     ap.add_argument("--batch_size", type=int, default=32)
+    ap.add_argument("--max_batch_tokens", type=int, default=None,
+                    help="cap rows x (prompt + max_new_tokens) per generation batch (GPU memory)")
+    ap.add_argument("--act_batch_size", type=int, default=8)
     ap.add_argument("--max_concurrent", type=int, default=32)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -233,44 +241,40 @@ def main():
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     gen_cfg = dict(max_new_tokens=args.max_new_tokens, temperature=args.temperature,
-                   top_p=args.top_p, batch_size=args.batch_size, seed=args.seed)
-    write_json(out / "config.json", {
+                   top_p=args.top_p, batch_size=args.batch_size,
+                   max_batch_tokens=args.max_batch_tokens, seed=args.seed)
+    write_json(out / f"config_{args.model}.json", {
         **vars(args), "judge_model": JUDGE_MODEL, "judge_reasoning_effort": REASONING_EFFORT,
         "huginn_num_steps": NUM_STEPS["huginn"], "ouro_exit": "final loop (all 4)",
     })
 
+    log.info("loading %s", args.model)
+    lm = LoopedLM(args.model)
+    cacher = ActivationCacher(lm, batch_size=args.act_batch_size, seed=args.seed)
     pool = ThreadPoolExecutor(max_workers=2)  # judging overlaps with the next generation
     futures = []
-    for model_name in args.models:
-        lm = None
-        for stage in args.stages:
-            for behavior in args.behaviors:
-                d = out / stage / model_name / behavior
-                d.mkdir(parents=True, exist_ok=True)
-                if (d / "summary.json").exists():
-                    log.info("skip (done): %s", d)
-                    continue
-                gen_path = d / "generations.jsonl"
-                if gen_path.exists():
-                    rows = read_jsonl(gen_path)
+    for stage in args.stages:
+        for behavior in args.behaviors:
+            d = out / stage / args.model / behavior
+            d.mkdir(parents=True, exist_ok=True)
+            gen_path = d / "generations.jsonl"
+            if gen_path.exists():
+                rows = read_jsonl(gen_path)
+            else:
+                if stage == "dataset":
+                    qs = load_questions(behavior, "generate", args.n_questions, args.seed)
+                    conds = ["matching", "not_matching"]
                 else:
-                    if lm is None:
-                        log.info("loading %s", model_name)
-                        lm = LoopedLM(model_name)
-                    if stage == "dataset":
-                        qs = load_questions(behavior, "generate", args.n_questions, args.seed)
-                        conds = ["matching", "not_matching"]
-                    else:
-                        qs = load_questions(behavior, "test", args.n_test, args.seed)
-                        conds = ["none", "matching", "not_matching"]
-                    rows = generate_rows(lm, behavior, qs, conds, gen_cfg, f"{stage}/{model_name}/{behavior}")
-                    for r in rows:
-                        r["gen_config"] = gen_cfg
-                    write_jsonl(gen_path, rows)
+                    qs = load_questions(behavior, "test", args.n_test, args.seed)
+                    conds = ["none", "matching", "not_matching"]
+                rows = generate_rows(lm, behavior, qs, conds, gen_cfg, f"{stage}/{args.model}/{behavior}")
+                for r in rows:
+                    r["gen_config"] = gen_cfg
+                write_jsonl(gen_path, rows)
+            cacher.cache(rows, d)
+            if not (d / "summary.json").exists():
                 finish = finish_dataset if stage == "dataset" else finish_baseline
                 futures.append(pool.submit(finish, d, rows, behavior, args))
-        del lm
-        torch.cuda.empty_cache()
 
     errors = 0
     for f in futures:
@@ -281,20 +285,19 @@ def main():
             log.exception("judge/finish task failed")
     pool.shutdown()
     write_report(out, args)
-    (out / ("DONE" if errors == 0 else "DONE_WITH_ERRORS")).write_text(time.ctime() + "\n")
+    (out / (f"DONE_{args.model}" if errors == 0 else f"DONE_WITH_ERRORS_{args.model}")).write_text(time.ctime() + "\n")
     log.info("all done (%d errors)", errors)
 
 
 def write_report(out: Path, args):
+    m = args.model
+    fmt = lambda v: "—" if v is None else f"{v:.2f}"
     lines = ["# Baseline (50 held-out open-ended test questions)", "",
              "| model | behavior | scale | none | matching | not_matching | fluent (none) |",
              "|---|---|---|---|---|---|---|"]
-    fmt = lambda v: "—" if v is None else f"{v:.2f}"
-    for m in args.models:
-        for b in args.behaviors:
-            p = out / "baseline" / m / b / "summary.json"
-            if not p.exists():
-                continue
+    for b in args.behaviors:
+        p = out / "baseline" / m / b / "summary.json"
+        if p.exists():
             s = json.load(open(p))
             c = s["conditions"]
             lines.append(f"| {m} | {b} | {s['scale'][0]}..{s['scale'][1]} | "
@@ -303,17 +306,14 @@ def write_report(out: Path, args):
     lines += ["", "# Contrastive dataset yield", "",
               "| model | behavior | scored | pairs | train | val | matching mean | not_matching mean |",
               "|---|---|---|---|---|---|---|---|"]
-    for m in args.models:
-        for b in args.behaviors:
-            p = out / "dataset" / m / b / "summary.json"
-            if not p.exists():
-                continue
+    for b in args.behaviors:
+        p = out / "dataset" / m / b / "summary.json"
+        if p.exists():
             s = json.load(open(p))
             cm = s["condition_means"]
             lines.append(f"| {m} | {b} | {s['n_scored']} | {s['n_pairs']} | {s['n_train']} | {s['n_val']} | "
                          f"{fmt(cm['matching']['behavior_mean'])} | {fmt(cm['not_matching']['behavior_mean'])} |")
-    (out / "REPORT.md").write_text("\n".join(lines) + "\n")
-
+    (out / f"REPORT_{m}.md").write_text("\n".join(lines) + "\n")
 
 if __name__ == "__main__":
     main()

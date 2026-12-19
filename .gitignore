@@ -218,3 +218,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Steering run outputs (large; kept off git)
+steering/runs/

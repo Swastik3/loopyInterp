@@ -22,12 +22,12 @@ Do not run any experiments on Nanbeige for now.
 **Transport maps: derive the loop-j vector from the loop-i vector.** 
 
 - Instead of extracting a separate vector per loop, learn a single linear map $T\_{ij}$ that carries directions between loops, and test whether one map works for *all* concepts. If it does, the loop changes the coordinate system in a concept-independent way, which is a strong structural claim. Precedent: Jacobian-lens transports exist for reading content, not for constructing steering vectors
-  - Step 1: Find contrastive datasets for high level behaviors (open-ended) [DONE]
-    - Step 1.1: Test baseline performance of the model on the dataset with and without the queues.
-  - Step 2: Measure steering baseline performance (by layer and by loop) on them, extracting a new steering vector for each (loop_index, layer) pair.
-    - Compare best baseline across behaviors for both models, Huginn and Ouro
-- Step 3A: Compare cosine similarity of steering vectors for a given model and behavior across different loops but same layers
-- Step 3B: Learn a common linear map for loop i to loop j for a each layer and see if these maps hold across concepts.
+- Step 1: Find contrastive datasets for high level behaviors (open-ended) [DONE]
+  - Step 1.1: Test baseline performance of the model on the dataset with and without the queues.
+- Step 2A: Compare cosine similarity of steering vectors for a given model and behavior across different loops but same layers
+- Step 2B: Learn a common linear map for loop i to loop j for a each layer and see if these maps hold across concepts.
+- Step 3: Measure steering baseline performance (by layer and by loop) on them, extracting a new steering vector for each (loop_index, layer) pair.
+  - Compare best baseline across behaviors for both models, Huginn and Ouro
 
 
 

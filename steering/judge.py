@@ -15,8 +15,10 @@ from behavior_prompts import (
 
 logger = logging.getLogger(__name__)
 
-JUDGE_MODEL = "gpt-5-mini"
-REASONING_EFFORT = "minimal"
+# v1 Huginn/Ouro runs used gpt-5-mini at "minimal"; it was retired from the API by 2026-12, and its successor
+# has no "minimal" effort ("low" is the nearest). Agreement with the old judge: runs/v1/judge_calibration.json.
+JUDGE_MODEL = "gpt-5.4-mini"
+REASONING_EFFORT = "low"
 
 
 class Judge:
