@@ -14,7 +14,6 @@ Looped (recurrent-depth) transformers apply the same blocks many times, so they 
 | Ouro-2.6B | 48 decoder layers (hidden 2048), whole stack looped | 4 | steering, manifolds |
 | Huginn-0125 | 3.5B; 2-layer prelude, 4-layer recurrent block, 2-layer coda (hidden 5280); 132 effective layers | 32 | cosines, manifolds |
 | Inkling 2 Mini | 6-layer prelude, 12-layer loop, 6-layer coda (hidden 2304); each loop restarts from the prelude output and gets a gated update from the previous loop | 3 | steering, manifolds |
-| Llama-3.2-3B | 28 layers, no loops | none | manifold baseline |
 | Qwen3-4B-Base | 36 layers, no loops | none | manifold baseline |
 
 Huginn is a base model and follows the system-prompt cues weakly, so it is left out of the steering results.
